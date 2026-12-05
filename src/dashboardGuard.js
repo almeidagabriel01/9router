@@ -230,6 +230,9 @@ export async function proxy(request) {
     return NextResponse.json({ error: "API key required for remote API access" }, { status: 401 });
   }
 
+  // Summary for external clients (Orca): API key accepted, otherwise normal auth below.
+  if (pathname === "/api/usage/summary" && await hasValidApiKey(request)) return NextResponse.next();
+
   // Deny-by-default for /api/* — public allow-list bypasses, everything else requires auth.
   if (pathname.startsWith("/api/")) {
     if (isPublicApi(pathname)) return NextResponse.next();
