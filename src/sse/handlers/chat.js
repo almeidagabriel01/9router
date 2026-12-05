@@ -27,6 +27,8 @@ import { updateProviderCredentials, checkAndRefreshToken } from "../services/tok
 import { getProjectIdForConnection } from "open-sse/services/projectId.js";
 import { stripModelContextMarker } from "open-sse/utils/modelMarkers.js";
 import { getKeyAccessContext, enforceKeyAccess, filterAdapterModels } from "../services/keyAccess.js";
+import { getRoutingSettings } from "@/lib/routingSettings.js";
+import { isModelAllowed } from "open-sse/services/accountPolicy.js";
 import { resolveSmartChoice } from "../services/systemoneRouter.js";
 
 /**
@@ -295,6 +297,16 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
       return errorResponse(lastStatus || HTTP_STATUS.SERVICE_UNAVAILABLE, lastError || "All accounts unavailable", lastHeaders);
     }
 
+    // Per-account policy from the routing panel: model allow-list and default effort.
+    const accountCfg = (await getRoutingSettings()).perConnection[credentials.connectionId];
+    if (!isModelAllowed(accountCfg, model, requestedModel, `${provider}/${model}`)) {
+      log.warn("CHAT", `ACC:${credentials.connectionName} does not allow ${provider}/${model} → NEXT ACCOUNT`);
+      excludeConnectionIds.add(credentials.connectionId);
+      lastError = `No account allows model ${provider}/${model}`;
+      lastStatus = HTTP_STATUS.NOT_FOUND;
+      continue;
+    }
+
     // Account selection shown in the unified "▶" line (acc:...)
     const refreshedCredentials = await checkAndRefreshToken(provider, credentials);
 
@@ -340,6 +352,7 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
       pxpipeTransform: chatSettings.pxpipeEnabled ? await getPxpipeTransform() : null,
       onPxpipeEvent: appendPxpipeEvent,
       providerThinking,
+      accountEffort: accountCfg?.effort || null,
       // Per-provider user overrides (custom headers / connect timeout) from settings
       providerOverrides: (chatSettings.providerOverrides || {})[provider] || null,
       // Detect source format by endpoint + body
