@@ -113,6 +113,13 @@ const getPageInfo = (pathname) => {
       icon: "security",
       breadcrumbs: [],
     };
+  if (pathname.includes("/routing"))
+    return {
+      title: "Routing Rule",
+      description: "Usage limit, account order, pinning, models and effort per account",
+      icon: "alt_route",
+      breadcrumbs: [],
+    };
   if (pathname.includes("/token-saver"))
     return {
       title: "Token Saver",

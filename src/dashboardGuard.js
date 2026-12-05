@@ -31,6 +31,7 @@ const PUBLIC_API_PATHS = [
   "/api/auth/saml",
   "/api/version",
   "/api/settings/require-login",
+  "/api/accounts/load", // validates its own API key
 ];
 
 // Public top-level prefixes (LLM API endpoints with their own API key auth).
@@ -229,6 +230,9 @@ export async function proxy(request) {
     if (await canAccessPublicLlmApi(request)) return NextResponse.next();
     return NextResponse.json({ error: "API key required for remote API access" }, { status: 401 });
   }
+
+  // Summary for external clients (Orca): API key accepted, otherwise normal auth below.
+  if (pathname === "/api/usage/summary" && await hasValidApiKey(request)) return NextResponse.next();
 
   // Deny-by-default for /api/* — public allow-list bypasses, everything else requires auth.
   if (pathname.startsWith("/api/")) {

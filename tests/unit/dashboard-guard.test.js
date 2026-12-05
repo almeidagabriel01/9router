@@ -306,3 +306,24 @@ describe("dashboard guard helpers", () => {
     expect(__test__.extractApiKey(apiRequest)).toBe("header-key");
   });
 });
+
+describe("dashboard guard /api/usage/summary", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mocks.getSettings.mockResolvedValue({ requireLogin: true });
+    mocks.getConsistentMachineId.mockResolvedValue("cli-token");
+    mocks.verifyDashboardAuthToken.mockResolvedValue(false);
+  });
+
+  it("accepts a valid API key only on the summary path", async () => {
+    mocks.validateApiKey.mockResolvedValue(true);
+    const h = { authorization: "Bearer k" };
+    expect(await proxy(request("/api/usage/summary", h))).toBe(mocks.nextResponse);
+    expect((await proxy(request("/api/usage/stats", h))).status).toBe(401);
+  });
+
+  it("rejects summary without a valid key or login", async () => {
+    mocks.validateApiKey.mockResolvedValue(false);
+    expect((await proxy(request("/api/usage/summary", { authorization: "Bearer bad" }))).status).toBe(401);
+  });
+});
