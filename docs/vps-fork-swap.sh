@@ -49,7 +49,7 @@ install)
     else
       git clone --branch "$FORK_BRANCH" "$FORK_URL" "$FORK_DIR"
     fi
-    (cd "$FORK_DIR" && npm ci && npm run build)
+    (cd "$FORK_DIR" && npm install --no-audit --no-fund && npm run build)
   fi
   ENTRY="server.js"; [ -f "$STANDALONE/custom-server.js" ] && ENTRY="custom-server.js"  # real socket IP, like the CLI
   [ -f "$STANDALONE/$ENTRY" ] || { echo "no standalone build at $STANDALONE" >&2; exit 1; }
