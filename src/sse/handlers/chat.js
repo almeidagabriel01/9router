@@ -303,6 +303,7 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
     const accountCfg = policyFor(await getRoutingSettings(), credentials.connectionId, provider);
     if (!isModelAllowed(accountCfg, model, requestedModel, `${provider}/${model}`)) {
       log.warn("CHAT", `ACC:${credentials.connectionName} does not allow ${provider}/${model} → NEXT ACCOUNT`);
+      credentials.releaseLoad?.(); // the slot was reserved at selection; this account will not run it
       excludeConnectionIds.add(credentials.connectionId);
       lastError = `No account allows model ${provider}/${model}`;
       lastStatus = HTTP_STATUS.NOT_FOUND;
