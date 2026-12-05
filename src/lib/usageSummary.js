@@ -51,6 +51,9 @@ export function buildSummary({ connections, usageById = {}, byAccount = {}, load
         window7d: w7d,
         activeAgents: Math.max(pending, loadById[c.id] || 0),
         status,
+        // Consumers use this direct value to render a per-account ceiling.
+        // Keep `effective` for the rest of the routing policy contract.
+        maxUtilization: eff.maxUtilization,
         effective: eff,
       };
     });

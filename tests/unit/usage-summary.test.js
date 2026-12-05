@@ -38,4 +38,13 @@ describe("buildSummary", () => {
     const r = buildSummary({ connections: conns, usageById: { b: q(80) }, settings: { maxUtilization: 90, windows: ["7d"] }, now });
     expect(r.accounts.find((a) => a.id === "b").status).toBe("ok");
   });
+  it("exposes each account's effective ceiling", () => {
+    const r = buildSummary({
+      connections: conns,
+      settings: { maxUtilization: 75, perConnection: { b: { maxUtilization: 50 } } },
+      now,
+    });
+    expect(r.accounts.find((a) => a.id === "a").maxUtilization).toBe(75);
+    expect(r.accounts.find((a) => a.id === "b").maxUtilization).toBe(50);
+  });
 });
