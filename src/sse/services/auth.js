@@ -1,4 +1,5 @@
-import { getProviderConnections, validateApiKey, updateProviderConnection, getSettings, getProxyPools } from "@/lib/localDb";
+import { getProviderConnections, validateApiKey, updateProviderConnection, getSettings, getProxyPools, getApiKeyByKey } from "@/lib/localDb";
+import { selectConnection, acquireLoad } from "./accountBalancer.js";
 import { resolveConnectionProxyConfig, pickProxyPoolId } from "@/lib/network/connectionProxy";
 import { formatRetryAfter, checkFallbackError, isModelLockActive, buildModelLockUpdate, getEarliestModelLockUntil } from "open-sse/services/accountFallback.js";
 import { MAX_RATE_LIMIT_COOLDOWN_MS } from "open-sse/config/errorConfig.js";
@@ -153,6 +154,15 @@ export async function getProviderCredentials(provider, excludeConnectionIds = nu
         log.info("AUTH", `${provider} | pinned to ${connection.id?.slice(0, 8)} (${connection.name || connection.email || "unnamed"})`);
       }
     }
+    // Key pin (apiKeyId -> connection) and usage balancing (claude/codex); see docs/account-routing.md
+    if (!connection) {
+      const apiKeyId = options?.apiKey ? (await getApiKeyByKey(options.apiKey))?.id || null : null;
+      const picked = await selectConnection(providerId, availableConnections, { apiKeyId });
+      if (picked.connection) {
+        connection = picked.connection;
+        log.info("AUTH", `${provider} | ${picked.reason} → ${connection.id?.slice(0, 8)}`);
+      }
+    }
     if (connection) {
       // skip strategy
     } else if (strategy === "round-robin") {
@@ -200,8 +210,11 @@ export async function getProviderCredentials(provider, excludeConnectionIds = nu
     }
 
     const resolvedProxy = await resolveConnectionProxyConfig(connection.providerSpecificData || {});
+    // Reserve an agent slot inside the mutex so concurrent requests spread out.
+    const releaseLoad = options?.trackLoad ? acquireLoad(connection.id) : null;
 
     return {
+      releaseLoad,
       authType: connection.authType,
       apiKey: connection.apiKey,
       accessToken: connection.accessToken,
