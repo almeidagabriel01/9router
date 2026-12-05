@@ -8,11 +8,19 @@ import { refreshAndUpdateCredentials } from "../[connectionId]/route.js";
 
 export const dynamic = "force-dynamic";
 
-// Only Claude exposes the 5h/7d windows here (Codex has no usage cache); the read is cached for routing.usageTtlSec.
+// The Codex usage reader has no cache of its own (the Claude one does), and this route is polled.
+const codexCache = new Map(); // connectionId -> { at, usage }
+
+// Claude and Codex expose the 5h/7d windows; each read is cached for routing.usageTtlSec.
 async function readUsage(conn, routing) {
+  const maxAgeMs = routing.usageTtlSec * 1000;
+  const hit = codexCache.get(conn.id);
+  if (hit && Date.now() - hit.at < maxAgeMs) return hit.usage;
   try {
     const { connection } = await refreshAndUpdateCredentials(conn, false);
-    return await getUsageForProvider(connection, null, { maxAgeMs: routing.usageTtlSec * 1000 });
+    const usage = await getUsageForProvider(connection, null, { maxAgeMs });
+    if (conn.provider === "codex" && usage?.quotas) codexCache.set(conn.id, { at: Date.now(), usage });
+    return usage;
   } catch {
     return null;
   }
@@ -25,7 +33,7 @@ export async function GET() {
   const usageById = {};
   await Promise.all(
     connections
-      .filter((c) => c.provider === "claude" && c.authType === "oauth")
+      .filter((c) => (c.provider === "claude" || c.provider === "codex") && c.authType === "oauth")
       .map(async (c) => { usageById[c.id] = await readUsage(c, routing); }),
   );
   const summary = buildSummary({
