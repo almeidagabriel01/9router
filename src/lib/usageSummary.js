@@ -51,6 +51,7 @@ export function buildSummary({ connections, usageById = {}, byAccount = {}, load
         window7d: w7d,
         activeAgents: Math.max(pending, loadById[c.id] || 0),
         status,
+        maxUtilization: eff.maxUtilization, // flat copy: the Orca bar reads it here
         effective: eff,
       };
     });
