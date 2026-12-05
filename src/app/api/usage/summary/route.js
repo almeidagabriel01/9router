@@ -8,12 +8,34 @@ import { refreshAndUpdateCredentials } from "../[connectionId]/route.js";
 
 export const dynamic = "force-dynamic";
 
-// Only Claude exposes the 5h/7d windows here (Codex has no usage cache); the read is cached for routing.usageTtlSec.
+// Codex has no provider-level cache and this route is polled, so cache it per
+// connection with the same configurable TTL used by the routing policy.
+const codexCache = new Map(); // connectionId -> { at, usage, pending }
+
+// Claude and Codex OAuth expose the 5h/7d windows.
 async function readUsage(conn, routing) {
-  try {
+  const maxAgeMs = routing.usageTtlSec * 1000;
+  const hit = conn.provider === "codex" ? codexCache.get(conn.id) : null;
+  if (hit && Date.now() - hit.at < maxAgeMs) return hit.usage;
+  if (hit?.pending) return hit.pending;
+
+  const read = (async () => {
     const { connection } = await refreshAndUpdateCredentials(conn, false);
-    return await getUsageForProvider(connection, null, { maxAgeMs: routing.usageTtlSec * 1000 });
+    return getUsageForProvider(connection, null, { maxAgeMs });
+  })();
+
+  if (conn.provider !== "codex") {
+    try { return await read; } catch { return null; }
+  }
+
+  codexCache.set(conn.id, { ...hit, pending: read });
+  try {
+    const usage = await read;
+    if (usage?.quotas) codexCache.set(conn.id, { at: Date.now(), usage, pending: null });
+    else codexCache.delete(conn.id);
+    return usage;
   } catch {
+    codexCache.delete(conn.id);
     return null;
   }
 }
@@ -25,7 +47,7 @@ export async function GET() {
   const usageById = {};
   await Promise.all(
     connections
-      .filter((c) => c.provider === "claude" && c.authType === "oauth")
+      .filter((c) => (c.provider === "claude" || c.provider === "codex") && c.authType === "oauth")
       .map(async (c) => { usageById[c.id] = await readUsage(c, routing); }),
   );
   const summary = buildSummary({

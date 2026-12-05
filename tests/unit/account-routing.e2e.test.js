@@ -28,6 +28,7 @@ vi.mock("@/sse/services/tokenRefresh.js", () => ({ checkAndRefreshToken: async (
 const db = await import("@/lib/db/index.js");
 const bal = await import("@/sse/services/accountBalancer.js");
 const { updateRoutingSettings, resetRoutingCache } = await import("@/lib/routingSettings.js");
+const { getLoadSnapshot } = await import("../../src/sse/services/accountBalancer.js");
 const { handleChat } = await import("../../src/sse/handlers/chat.js");
 const loadRoute = await import("../../src/app/api/accounts/load/route.js");
 const { PUT: putRouting } = await import("../../src/app/api/settings/routing/route.js");
@@ -126,5 +127,15 @@ describe("routing end-to-end (mocked upstream)", () => {
     expect(upstream.calls.every((c) => idByToken(c.token) !== conns.gapsgames.id)).toBe(true);
     await ask(keys.main, { reasoning_effort: "high" }); // client's own effort wins
     expect(upstream.calls[1].body.thinking?.budget_tokens).toBeGreaterThan(1024);
+  });
+
+  it("a model no account allows leaves no agent slot reserved", async () => {
+    await reset();
+    await putRouting(new Request("http://x/api/settings/routing", { method: "PUT", body: JSON.stringify({
+      perConnection: {}, perProvider: { claude: { models: ["claude-opus-4-5"] } },
+    }) }));
+    const res = await ask(keys.main);
+    expect(res.status).toBe(404);
+    expect(getLoadSnapshot()).toEqual({});
   });
 });
