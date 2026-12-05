@@ -4,33 +4,40 @@ For `claude` and `codex` subscription (OAuth) accounts, 9router picks the accoun
 
 ## The rule
 
-1. Usage of an account = the larger of its 5h and weekly windows (`windows`).
-2. Accounts under `maxUtilization` (default 75%) compete. Order: usage (in `tieBand` steps of 5 points), then fewest active agents, then preference.
-3. An account at or above `maxUtilization` is skipped, except to keep `minAgentsOnHot` agents (default 1) on it, so it is never emptied.
+1. Usage of an account = the larger of the checked windows (`windows`, global or per account). No reading at all = `unknownUsage`.
+2. Accounts under their ceiling (`maxUtilization`, global or per account) compete. Order by `criteria` (default: usage in `tieBand` steps, then fewest active agents, then preference).
+3. An account at or above its ceiling is skipped, except to keep `minAgentsOnHot` agents on it (so it is never emptied). At `limitUtilization` it gets nothing.
 4. If every account is hot and full, the least used one wins.
-5. An API key can be pinned to one account (below). Pinning wins over usage; if the pinned account is rate-limited, the normal fallback takes over.
+5. An API key can be pinned to one account. Pinning wins over usage; if the pinned account is rate-limited, the normal fallback takes over.
 
-Other providers keep their usual strategy (fill-first / round-robin). Usage is read from the provider (5 min cache for Claude, 1 min for Codex, stale value used while it refreshes), so selection never hammers the usage endpoints.
+Other providers keep their usual strategy (fill-first / round-robin). Usage is cached per connection for `usageTtlSec` (stale value used while it refreshes), so selection never hammers the usage endpoints.
 
-## Settings
+## Settings (nothing is hardcoded)
 
-Stored in the settings JSON under `routing`; read through `getRoutingSettings()` (`src/lib/routingSettings.js`), changes apply within seconds, no restart.
+Stored in the settings table under `routing`; read through `getRoutingSettings()` (`src/lib/routingSettings.js`). Edit them in **/dashboard/routing** or `PUT /api/settings/routing`; the next request uses the new values, no restart. Out-of-range values are rejected with a pt-BR message (400). `PUT {"reset": true}` restores every default. The values below are only the first-install defaults; limits and labels live in `src/lib/routingSchema.js` and come back in `GET` as `_defaults` / `_limits`.
 
-```json
-{
-  "maxUtilization": 75,
-  "minAgentsOnHot": 1,
-  "windows": ["5h", "7d"],
-  "tieBand": 5,
-  "preference": ["<connectionId gapsgames>", "<connectionId Pessoal>", "<connectionId Beyond>"],
-  "pinned": { "<apiKeyId>": "<connectionId>" },
-  "perConnection": {}
-}
-```
+| Key | Default | Limits | Meaning |
+|---|---|---|---|
+| `maxUtilization` | 75 | 1–100 % | Ceiling: above it the account is avoided. Per-account override. |
+| `limitUtilization` | 100 | 1–100 % | Account is "full" (status `limitado`, not even the minimum). Never below the ceiling. |
+| `minAgentsOnHot` | 1 | 0–1000 | Agents a hot account keeps. Per-account override. |
+| `tieBand` | 5 | 0–100 pts | Usage within this band ties. 0 = no ties. |
+| `unknownUsage` | 0 | 0–100 % | Usage assumed with no window data (fallback). |
+| `windows` | `["5h","7d"]` | 5h, 7d (≥1) | Windows considered. Per-account override. |
+| `balancedProviders` | claude, codex | subset | Providers balanced by usage. |
+| `criteria` | usage, load, preference | permutation | Order of the criteria. |
+| `preference` | `[]` | connection ids | Tie-break order (drag in the panel); empty = connection `priority`. |
+| `usageTtlSec` | 60 | 5–3600 s | Max age of a usage reading (also passed to the Claude usage cache). |
+| `usageColdWaitMs` | 2500 | 0–30000 ms | First read waits this long, then routes without it. |
+| `configCacheSec` | 2 | 0–60 s | In-memory cache of this rule (saving from the panel clears it at once). |
+| `agentActiveSec` | 0 | 0–3600 s | An agent still counts as active this long after its request ends (idle after). 0 = only while the request is open. |
+| `agentLeakMin` | 30 | 1–240 min | Safety net: an unreleased reservation expires. |
+| `refreshSec` | 30 | 0–600 s | Panel refresh of the usage. 0 = manual. |
+| `pinned` | `{}` | `{apiKeyId: connectionId}` | Pin a key to an account. |
+| `perConnection` | `{}` | see below | Per-account overrides. |
+| `perProvider` | `{}` | `{provider: {models, effort}}` | Models/effort for accounts without their own. |
 
-- **Priority:** `preference` lists connection ids, most preferred first. Empty, or for ids not listed, the connection `priority` field (dashboard order of the provider's connections) is used.
-- **Pin a key:** `pinned[apiKeyId] = connectionId`. Remove the entry to go back to balancing. Ids come from the dashboard (keys and connections pages) or `GET /api/keys`.
-- `perConnection` (models/effort) is owned by the model-restriction feature; the balancer ignores it.
+`perConnection[id]` = `{ maxUtilization, minAgentsOnHot, windows, models, effort }`; `null`/empty = use the global value. `models` (allow-list, empty = any) and `effort` (low, medium, high, xhigh) fall back to `perProvider[provider]`.
 
 From code: `updateRoutingSettings({ pinned: { ... } })`.
 
@@ -40,7 +47,8 @@ From code: `updateRoutingSettings({ pinned: { ... } })`.
 
 ```json
 { "accounts": [{ "connectionId": "…", "provider": "claude", "name": "…", "activeAgents": 2,
-  "utilization": { "5h": 41, "7d": 63, "max": 63 }, "hot": false }] }
+  "utilization": { "5h": 41, "7d": 63, "max": 63 }, "hot": false,
+  "effective": { "maxUtilization": 75, "minAgentsOnHot": 1, "windows": ["5h","7d"], "limitUtilization": 100 } }] }
 ```
 
-`activeAgents` = chat requests in flight on that account (a streamed response counts until the stream ends). It is per process and resets on restart. No tokens or e-mails are returned.
+`activeAgents` = chat requests in flight on that account (a streamed response counts until the stream ends), or the peak seen in the last `agentActiveSec` seconds when that is set. It is per process and resets on restart. No tokens or e-mails are returned.

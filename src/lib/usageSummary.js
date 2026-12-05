@@ -1,6 +1,10 @@
 // Per-account usage summary for external consumers (Orca bar). Pure builder + thin loader.
-const DEFAULT_MAX_UTILIZATION = 75; // only used when routing settings are unavailable
-const WINDOW_KEYS = { "5h": "session (5h)", "7d": "weekly (7d)" };
+import { normalizeRouting, effectiveFor } from "@/lib/routingSchema.js";
+
+const WINDOW_KEYS = {
+  claude: { "5h": "session (5h)", "7d": "weekly (7d)" },
+  codex: { "5h": "session", "7d": "weekly" },
+};
 
 export function maskLabel(name) {
   const s = String(name || "").trim();
@@ -8,14 +12,10 @@ export function maskLabel(name) {
   return at < 0 ? s : `${s.slice(0, 1)}***`;
 }
 
-function windowOf(usage, id) {
-  const q = usage?.quotas?.[WINDOW_KEYS[id]];
+function windowOf(usage, provider, id) {
+  const q = usage?.quotas?.[(WINDOW_KEYS[provider] || {})[id]];
   if (!q || typeof q.used !== "number") return null;
   return { usedPercent: Math.round(q.used * 10) / 10, resetAt: q.resetAt || null };
-}
-
-function activeCount(byAccount, id) {
-  return Object.values(byAccount?.[id] || {}).reduce((a, n) => a + n, 0);
 }
 
 function isLocked(conn, now) {
@@ -24,29 +24,41 @@ function isLocked(conn, now) {
   );
 }
 
-export function buildSummary({ connections, usageById = {}, byAccount = {}, settings = {}, now = Date.now() }) {
-  const max = Number.isFinite(settings.maxUtilization) ? settings.maxUtilization : DEFAULT_MAX_UTILIZATION;
-  const windows = Array.isArray(settings.windows) && settings.windows.length ? settings.windows : ["5h", "7d"];
+// `settings` is the routing rule (getRoutingSettings()); every threshold comes from it.
+// `loadById` (balancer view) wins over `byAccount` (pending-request counters) when higher.
+export function buildSummary({ connections, usageById = {}, byAccount = {}, loadById = {}, settings = {}, now = Date.now() }) {
+  const routing = normalizeRouting(settings);
   const accounts = connections
     .filter((c) => c.isActive !== false)
     .map((c) => {
       const usage = usageById[c.id];
-      const w5h = windowOf(usage, "5h");
-      const w7d = windowOf(usage, "7d");
+      const w5h = windowOf(usage, c.provider, "5h");
+      const w7d = windowOf(usage, c.provider, "7d");
       const byId = { "5h": w5h, "7d": w7d };
-      const peak = Math.max(0, ...windows.map((id) => byId[id]?.usedPercent ?? 0));
+      const eff = effectiveFor(routing, c.id);
+      const known = eff.windows.map((id) => byId[id]?.usedPercent).filter((v) => v !== undefined);
+      const assumed = routing.balancedProviders.includes(c.provider) ? routing.unknownUsage : 0;
+      const peak = known.length ? Math.max(...known) : assumed;
       let status = "ok";
-      if (isLocked(c, now) || peak >= 100) status = "limitado";
-      else if (peak >= max) status = "evitado";
+      if (isLocked(c, now) || peak >= eff.limitUtilization) status = "limitado";
+      else if (peak >= eff.maxUtilization) status = "evitado";
+      const pending = Object.values(byAccount?.[c.id] || {}).reduce((a, n) => a + n, 0);
       return {
         id: c.id,
         provider: c.provider,
         label: maskLabel(c.name || c.displayName || c.email),
         window5h: w5h,
         window7d: w7d,
-        activeAgents: activeCount(byAccount, c.id),
+        activeAgents: Math.max(pending, loadById[c.id] || 0),
         status,
+        effective: eff,
       };
     });
-  return { generatedAt: new Date(now).toISOString(), maxUtilization: max, accounts };
+  const { maxUtilization, limitUtilization, minAgentsOnHot, tieBand, unknownUsage, usageTtlSec, agentActiveSec, windows, criteria, balancedProviders } = routing;
+  return {
+    generatedAt: new Date(now).toISOString(),
+    maxUtilization,
+    parameters: { maxUtilization, limitUtilization, minAgentsOnHot, tieBand, unknownUsage, usageTtlSec, agentActiveSec, windows, criteria, balancedProviders },
+    accounts,
+  };
 }

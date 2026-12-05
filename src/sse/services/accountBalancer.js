@@ -1,20 +1,30 @@
 import { getClaudeUsage } from "open-sse/services/usage/claude.js";
 import { getCodexUsage } from "open-sse/services/usage/codex.js";
 import { getRoutingSettings } from "@/lib/routingSettings.js";
+import { effectiveFor, normalizeRouting } from "@/lib/routingSchema.js";
 
-// Providers whose subscription (OAuth) accounts are picked by usage.
-export const USAGE_BALANCED_PROVIDERS = new Set(["claude", "codex"]);
-
-const USAGE_TTL_MS = 60000;        // refresh a connection's usage at most this often
-const USAGE_COLD_WAIT_MS = 2500;   // first read waits this long, then routes without it
-const LOAD_LEAK_MS = 30 * 60000;   // safety net: a leaked reservation expires
+// Last rule read; lets the sync helpers (acquireLoad/getLoad) follow the panel without awaiting.
+let lastRouting = normalizeRouting({});
+const track = (routing) => { lastRouting = routing; return routing; };
 
 // ---- load (active agents per connection) ----
+// A connection's load = requests in flight, or (agentActiveSec > 0) the highest in-flight count
+// seen in the last agentActiveSec seconds, so a short pause between an agent's calls does not
+// make the account look empty.
 const loadById = new Map();
+const peaks = new Map(); // connectionId -> [{ t, n }]
+
+function notePeak(id, n) {
+  const list = peaks.get(id) || [];
+  list.push({ t: Date.now(), n });
+  peaks.set(id, list.slice(-200));
+}
 
 export function acquireLoad(connectionId) {
   if (!connectionId) return () => {};
-  loadById.set(connectionId, (loadById.get(connectionId) || 0) + 1);
+  const next = (loadById.get(connectionId) || 0) + 1;
+  loadById.set(connectionId, next);
+  notePeak(connectionId, next);
   let done = false;
   const release = () => {
     if (done) return;
@@ -22,14 +32,21 @@ export function acquireLoad(connectionId) {
     clearTimeout(timer);
     const n = (loadById.get(connectionId) || 1) - 1;
     if (n > 0) loadById.set(connectionId, n); else loadById.delete(connectionId);
+    notePeak(connectionId, Math.max(n, 0));
   };
-  const timer = setTimeout(release, LOAD_LEAK_MS);
+  const timer = setTimeout(release, lastRouting.agentLeakMin * 60000);
   timer.unref?.();
   return release;
 }
 
-export const getLoad = (connectionId) => loadById.get(connectionId) || 0;
-export const getLoadSnapshot = () => Object.fromEntries(loadById);
+export function getLoad(connectionId) {
+  const live = loadById.get(connectionId) || 0;
+  const windowMs = lastRouting.agentActiveSec * 1000;
+  if (!windowMs) return live;
+  const since = Date.now() - windowMs;
+  return (peaks.get(connectionId) || []).reduce((m, p) => (p.t >= since ? Math.max(m, p.n) : m), live);
+}
+export const getLoadSnapshot = () => Object.fromEntries([...new Set([...loadById.keys(), ...peaks.keys()])].map((id) => [id, getLoad(id)]).filter(([, n]) => n > 0));
 
 // Release when the response body finishes, errors or is cancelled by the client.
 export function releaseWhenDone(response, release) {
@@ -61,36 +78,41 @@ export function windowsFromQuotas(provider, quotas) {
   return five === null && seven === null ? null : { "5h": five, "7d": seven };
 }
 
-async function defaultUsageFetcher(conn) {
+async function defaultUsageFetcher(conn, routing) {
   if (!conn.accessToken || conn.authType === "apikey") return null;
-  const usage = conn.provider === "codex" ? await getCodexUsage(conn.accessToken) : await getClaudeUsage(conn.accessToken);
+  const usage = conn.provider === "codex"
+    ? await getCodexUsage(conn.accessToken)
+    : await getClaudeUsage(conn.accessToken, null, { maxAgeMs: (routing?.usageTtlSec ?? 60) * 1000 });
   return windowsFromQuotas(conn.provider, usage?.quotas);
 }
 
-function refresh(conn, entry) {
-  entry.pending = usageFetcher(conn)
-    .then((v) => { if (v) { entry.value = v; entry.at = Date.now(); } else entry.at = Date.now() - USAGE_TTL_MS / 2; })
-    .catch(() => { entry.at = Date.now() - USAGE_TTL_MS / 2; })
+function refresh(conn, entry, routing) {
+  const ttl = routing.usageTtlSec * 1000;
+  entry.pending = usageFetcher(conn, routing)
+    .then((v) => { if (v) { entry.value = v; entry.at = Date.now(); } else entry.at = Date.now() - ttl / 2; })
+    .catch(() => { entry.at = Date.now() - ttl / 2; })
     .finally(() => { entry.pending = null; });
   return entry.pending;
 }
 
 // Stale-while-revalidate: never blocks on a connection that already has a reading.
-export async function getUsage(conn) {
+export async function getUsage(conn, routing = lastRouting) {
   let entry = usageCache.get(conn.id);
   if (!entry) { entry = { value: null, at: 0, pending: null }; usageCache.set(conn.id, entry); }
-  if (!entry.pending && Date.now() - entry.at >= USAGE_TTL_MS) refresh(conn, entry);
-  if (!entry.value && entry.pending) {
-    await Promise.race([entry.pending, new Promise((r) => setTimeout(r, USAGE_COLD_WAIT_MS).unref?.())]);
+  if (!entry.pending && Date.now() - entry.at >= routing.usageTtlSec * 1000) refresh(conn, entry, routing);
+  if (!entry.value && entry.pending && routing.usageColdWaitMs > 0) {
+    await Promise.race([entry.pending, new Promise((r) => setTimeout(r, routing.usageColdWaitMs).unref?.())]);
   }
   return entry.value;
 }
 
 // ---- the rule (pure) ----
-export function utilizationOf(windows, routing) {
-  if (!windows) return 0;
-  const vals = routing.windows.map((w) => windows[w]).filter((v) => Number.isFinite(v));
-  return vals.length ? Math.max(...vals) : 0;
+// Busiest of the checked windows (the account's own list, else the global one). No reading
+// at all -> routing.unknownUsage.
+export function utilizationOf(windows, routing, connectionId) {
+  const checked = effectiveFor(routing, connectionId).windows;
+  const vals = windows ? checked.map((w) => windows[w]).filter((v) => Number.isFinite(v)) : [];
+  return vals.length ? Math.max(...vals) : routing.unknownUsage;
 }
 
 function prefRank(conn, routing) {
@@ -99,10 +121,11 @@ function prefRank(conn, routing) {
 }
 
 /**
- * Pick a connection by usage. Order: busiest window ascending (in tieBand steps),
- * then fewest active agents, then preference. Hot accounts (>= maxUtilization) are
- * skipped except to keep minAgentsOnHot agents on them; if every account is hot
- * and full, the least used wins.
+ * Pick a connection by usage. Criteria (routing.criteria, default usage > load > preference):
+ * usage ascending in tieBand steps, fewest active agents, preference. An account at or above its
+ * ceiling (maxUtilization, global or its own) is skipped, except to keep minAgentsOnHot agents
+ * on it; at its limit (limitUtilization) it gets nothing; if every account is hot and full the
+ * least used wins.
  * @param {object[]} conns candidates
  * @param {{ windows: Map|object, load: (id)=>number, routing: object }} ctx
  */
@@ -110,11 +133,16 @@ export function pickByUsage(conns, { windows, load, routing }) {
   const get = (id) => (windows instanceof Map ? windows.get(id) : windows?.[id]);
   const band = (r) => (routing.tieBand > 0 ? Math.floor(r.u / routing.tieBand) : r.u);
   const rows = conns.map((c) => {
-    const u = utilizationOf(get(c.id), routing);
-    return { c, u, load: load(c.id), rank: prefRank(c, routing), hot: u >= routing.maxUtilization };
+    const eff = effectiveFor(routing, c.id);
+    const u = utilizationOf(get(c.id), routing, c.id);
+    return { c, u, eff, load: load(c.id), rank: prefRank(c, routing), hot: u >= eff.maxUtilization };
   });
-  const cmp = (a, b) => band(a) - band(b) || a.load - b.load || a.rank - b.rank || a.u - b.u;
-  const keepAlive = rows.filter((r) => r.hot && r.u < 100 && r.load < routing.minAgentsOnHot);
+  const key = { usage: band, load: (r) => r.load, preference: (r) => r.rank };
+  const cmp = (a, b) => {
+    for (const k of routing.criteria) { const d = key[k](a) - key[k](b); if (d) return d; }
+    return a.u - b.u;
+  };
+  const keepAlive = rows.filter((r) => r.hot && r.u < r.eff.limitUtilization && r.load < r.eff.minAgentsOnHot);
   const cool = rows.filter((r) => !r.hot);
   const best = keepAlive.sort(cmp)[0] || cool.sort(cmp)[0]
     || rows.sort((a, b) => a.u - b.u || a.load - b.load || a.rank - b.rank)[0];
@@ -123,28 +151,31 @@ export function pickByUsage(conns, { windows, load, routing }) {
 
 // ---- entry point used by auth.js ----
 export async function selectConnection(providerId, available, { apiKeyId = null } = {}) {
-  const routing = await getRoutingSettings();
+  const routing = track(await getRoutingSettings());
   const pinnedId = apiKeyId ? routing.pinned[apiKeyId] : null;
   const pinned = pinnedId && available.find((c) => c.id === pinnedId);
   if (pinned) return { connection: pinned, reason: "pinned" };
-  if (!USAGE_BALANCED_PROVIDERS.has(providerId)) return { connection: null };
+  if (!routing.balancedProviders.includes(providerId)) return { connection: null };
   const windows = new Map();
-  await Promise.all(available.map(async (c) => windows.set(c.id, await getUsage(c))));
+  await Promise.all(available.map(async (c) => windows.set(c.id, await getUsage(c, routing))));
   return { connection: pickByUsage(available, { windows, load: getLoad, routing }), reason: "usage" };
 }
 
 // Snapshot for GET /api/accounts/load (no secrets).
 export async function describeLoad(connections) {
-  const routing = await getRoutingSettings();
+  const routing = track(await getRoutingSettings());
   return Promise.all(connections.map(async (c) => {
-    const w = USAGE_BALANCED_PROVIDERS.has(c.provider) ? await getUsage(c) : null;
+    const w = routing.balancedProviders.includes(c.provider) ? await getUsage(c, routing) : null;
+    const eff = effectiveFor(routing, c.id);
+    const max = w ? utilizationOf(w, routing, c.id) : null;
     return {
       connectionId: c.id,
       provider: c.provider,
       name: c.displayName || c.name || null,
       activeAgents: getLoad(c.id),
-      utilization: w ? { "5h": w["5h"], "7d": w["7d"], max: utilizationOf(w, routing) } : null,
-      hot: w ? utilizationOf(w, routing) >= routing.maxUtilization : false,
+      utilization: w ? { "5h": w["5h"], "7d": w["7d"], max } : null,
+      hot: w ? max >= eff.maxUtilization : false,
+      effective: eff,
     };
   }));
 }

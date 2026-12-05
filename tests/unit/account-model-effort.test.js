@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { isModelAllowed, applyAccountEffort } from "../../open-sse/services/accountPolicy.js";
-import { sanitizeRoutingPatch } from "../../src/app/api/settings/routing/route.js";
+import { validateRoutingPatch } from "../../src/lib/routingSchema.js";
 import { handleChatCore } from "../../open-sse/handlers/chatCore.js";
 
 // Executors fetch through undici directly (proxyFetch.js), so mock that, not globalThis.fetch.
@@ -33,8 +33,8 @@ describe("account policy", () => {
     expect(applyAccountEffort({}, "bogus", "openai")).toEqual({});
   });
   it("sanitizes the panel payload", () => {
-    const out = sanitizeRoutingPatch({ evil: 1, perConnection: { a: { models: [" m ", 3, ""], effort: "nope" }, b: "x" }, pinned: { k: "a", z: 1 } });
-    expect(out).toEqual({ perConnection: { a: { models: ["m"], effort: null } }, pinned: { k: "a" } });
+    const { patch } = validateRoutingPatch({ evil: 1, perConnection: { a: { models: [" m ", 3, ""], effort: null }, b: "x" }, pinned: { k: "a", z: 1 } });
+    expect(patch).toEqual({ perConnection: { a: { models: ["m"], effort: null, maxUtilization: null, minAgentsOnHot: null, windows: null } }, pinned: { k: "a" } });
   });
 });
 
