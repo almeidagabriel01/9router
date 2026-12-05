@@ -26,7 +26,7 @@ const oauthCooldown = new Map();
 // Dedup + short TTL cache per access token. Many tabs / many accounts / auto-refresh
 // all funnel through here; without this each call hits Anthropic and triggers 429.
 const USAGE_CACHE_TTL_MS = 300000;
-const usageCache = new Map(); // token -> { promise } | { result, expiresAt }
+const usageCache = new Map(); // token -> { promise } | { result, at }
 
 export async function getClaudeUsage(accessToken, proxyOptions = null, options = {}) {
   const force = options?.force === true;
@@ -35,7 +35,9 @@ export async function getClaudeUsage(accessToken, proxyOptions = null, options =
   if (!force && accessToken) {
     const hit = usageCache.get(accessToken);
     if (hit?.promise) return hit.promise;
-    if (hit && hit.expiresAt > Date.now()) return hit.result;
+    // options.maxAgeMs lets the caller (routing panel) choose how old a read may be.
+    const maxAge = Number.isFinite(options?.maxAgeMs) ? options.maxAgeMs : USAGE_CACHE_TTL_MS;
+    if (hit?.result && Date.now() - hit.at < maxAge) return hit.result;
   }
 
   const stale = (!force && accessToken && usageCache.get(accessToken)?.result) || null;
@@ -46,7 +48,7 @@ export async function getClaudeUsage(accessToken, proxyOptions = null, options =
     if (accessToken && result?.quotas) {
       usageCache.set(accessToken, {
         result,
-        expiresAt: Date.now() + USAGE_CACHE_TTL_MS,
+        at: Date.now(),
       });
       return result;
     }

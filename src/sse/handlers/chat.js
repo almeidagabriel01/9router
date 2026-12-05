@@ -29,6 +29,7 @@ import { stripModelContextMarker } from "open-sse/utils/modelMarkers.js";
 import { releaseWhenDone } from "../services/accountBalancer.js";
 import { getKeyAccessContext, enforceKeyAccess, filterAdapterModels } from "../services/keyAccess.js";
 import { getRoutingSettings } from "@/lib/routingSettings.js";
+import { policyFor } from "@/lib/routingSchema.js";
 import { isModelAllowed } from "open-sse/services/accountPolicy.js";
 import { resolveSmartChoice } from "../services/systemoneRouter.js";
 
@@ -299,7 +300,7 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
     }
 
     // Per-account policy from the routing panel: model allow-list and default effort.
-    const accountCfg = (await getRoutingSettings()).perConnection[credentials.connectionId];
+    const accountCfg = policyFor(await getRoutingSettings(), credentials.connectionId, provider);
     if (!isModelAllowed(accountCfg, model, requestedModel, `${provider}/${model}`)) {
       log.warn("CHAT", `ACC:${credentials.connectionName} does not allow ${provider}/${model} → NEXT ACCOUNT`);
       excludeConnectionIds.add(credentials.connectionId);
