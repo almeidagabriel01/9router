@@ -18,6 +18,7 @@ export const NUMBER_PARAMS = {
   configCacheSec: { def: 2, min: 0, max: 60, unit: "s", label: "Cache desta configuração", help: "Quanto tempo a configuração fica em memória. Salvar pelo painel vale na hora." },
   agentActiveSec: { def: 0, min: 0, max: 3600, unit: "s", label: "Agente conta como ativo por", help: "Depois de terminar, um agente ainda conta como ativo por este tempo (ocioso depois). 0 = só enquanto a requisição está aberta." },
   agentLeakMin: { def: 30, min: 1, max: 240, unit: "min", label: "Reserva de agente expira em", help: "Rede de segurança: uma reserva que nunca foi liberada some depois deste tempo." },
+  sessionActiveSec: { def: 600, min: 0, max: 86400, unit: "s", label: "Agente (sessão) conta como ativo por", help: "Com a distribuição ligada, cada sessão de agente (Claude: x-claude-code-session-id, Codex: session-id) conta como um agente ativo na conta por este tempo desde o último pedido, mesmo parado entre pedidos, e fica na mesma conta. 0 = não usa sessão." },
   refreshSec: { def: 30, min: 0, max: 600, unit: "s", label: "Atualização do uso no painel", help: "Intervalo com que o painel recarrega o uso das contas. 0 = só manual." },
 };
 

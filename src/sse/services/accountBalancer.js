@@ -40,13 +40,30 @@ export function acquireLoad(connectionId) {
 }
 
 export function getLoad(connectionId) {
-  const live = loadById.get(connectionId) || 0;
+  const live = Math.max(loadById.get(connectionId) || 0, sessionCount(connectionId));
   const windowMs = lastRouting.agentActiveSec * 1000;
   if (!windowMs) return live;
   const since = Date.now() - windowMs;
   return (peaks.get(connectionId) || []).reduce((m, p) => (p.t >= since ? Math.max(m, p.n) : m), live);
 }
-export const getLoadSnapshot = () => Object.fromEntries([...new Set([...loadById.keys(), ...peaks.keys()])].map((id) => [id, getLoad(id)]).filter(([, n]) => n > 0));
+// ---- sessions (distribution on): one session = one agent, bound to an account while it keeps calling ----
+const sessions = new Map(); // sessionId -> { id: connectionId, t }
+const sessionWindowMs = () => (lastRouting.distribution ? lastRouting.sessionActiveSec * 1000 : 0);
+
+function pruneSessions(now = Date.now()) {
+  const w = lastRouting.sessionActiveSec * 1000;
+  for (const [sid, v] of sessions) if (now - v.t > w) sessions.delete(sid);
+}
+export function sessionCount(connectionId, exceptSid = null) {
+  if (!sessionWindowMs()) return 0;
+  pruneSessions();
+  let n = 0;
+  for (const [sid, v] of sessions) if (v.id === connectionId && sid !== exceptSid) n++;
+  return n;
+}
+export const __clearSessions = () => sessions.clear();
+
+export const getLoadSnapshot = () => Object.fromEntries([...new Set([...loadById.keys(), ...peaks.keys(), ...[...sessions.values()].map((v) => v.id)])].map((id) => [id, getLoad(id)]).filter(([, n]) => n > 0));
 
 // Release when the response body finishes, errors or is cancelled by the client.
 export function releaseWhenDone(response, release) {
@@ -157,7 +174,7 @@ export const isBalanced = (routing, providerId) => routing.balancedProviders.inc
   || (routing.balancedProviders.includes("*") && BALANCEABLE_PROVIDERS.includes(providerId));
 
 // ---- entry point used by auth.js ----
-export async function selectConnection(providerId, available, { apiKeyId = null } = {}) {
+export async function selectConnection(providerId, available, { apiKeyId = null, sessionId = null } = {}) {
   const routing = track(await getRoutingSettings());
   const pinnedId = apiKeyId ? routing.pinned[apiKeyId] : null;
   const pinned = pinnedId && available.find((c) => c.id === pinnedId);
@@ -165,7 +182,17 @@ export async function selectConnection(providerId, available, { apiKeyId = null 
   if (!isBalanced(routing, providerId)) return { connection: null };
   const windows = new Map();
   await Promise.all(available.map(async (c) => windows.set(c.id, await getUsage(c, routing))));
-  return { connection: pickByUsage(available, { windows, load: getLoad, routing }), reason: "usage" };
+  const sid = routing.distribution && routing.sessionActiveSec > 0 ? sessionId : null;
+  if (!sid) return { connection: pickByUsage(available, { windows, load: getLoad, routing }), reason: "usage" };
+  // Same agent keeps its account while it is under the limit; a new agent goes to the account with fewest agents.
+  pruneSessions();
+  const bound = sessions.get(sid);
+  const mine = bound && available.find((c) => c.id === bound.id);
+  const full = mine && utilizationOf(windows.get(mine.id), routing, mine.id) >= effectiveFor(routing, mine.id).limitUtilization;
+  const load = (id) => Math.max(loadById.get(id) || 0, sessionCount(id, sid));
+  const connection = mine && !full ? mine : pickByUsage(available, { windows, load, routing });
+  if (connection) sessions.set(sid, { id: connection.id, t: Date.now() });
+  return { connection, reason: "session" };
 }
 
 // Snapshot for GET /api/accounts/load (no secrets).

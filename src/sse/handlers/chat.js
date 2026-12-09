@@ -192,6 +192,9 @@ export async function handleChat(request, clientRawRequest = null) {
   return handleSingleModelChat(body, modelStr, clientRawRequest, request, apiKey, contextMarker ? `${modelStr.slice(modelStr.indexOf("/") + 1)}[${contextMarker}]` : null);
 }
 
+// One id per agent: Claude Code sends x-claude-code-session-id, Codex sends session-id.
+const agentSessionId = (h) => h?.["x-claude-code-session-id"] || h?.["session-id"] || null;
+
 /**
  * Handle single model chat request
  */
@@ -300,7 +303,7 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
 
   while (true) {
     model = baseModel; // each account applies its own ceiling to the requested model
-    const credentials = await getProviderCredentials(provider, excludeConnectionIds, model, { requestedModel: requestedModel || model, apiKey, trackLoad: true });
+    const credentials = await getProviderCredentials(provider, excludeConnectionIds, model, { requestedModel: requestedModel || model, apiKey, trackLoad: true, sessionId: agentSessionId(clientRawRequest?.headers) });
 
     // All accounts unavailable
     if (!credentials || credentials.allRateLimited) {

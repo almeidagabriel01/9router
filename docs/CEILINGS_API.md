@@ -9,6 +9,8 @@ Everything is edited in **/dashboard/routing** (or `PUT /api/settings/routing`) 
 - **Off** = the original flow, unchanged: usage decides first, only `claude`/`codex` are balanced, no provider alternatives.
 - **On**: agents and subagents spread evenly (fewest active agents decides first; a hot account still keeps only `minAgentsOnHot`), any provider listed in `balancedProviders` (or `"*"`) is balanced by load, and `providerAlternatives` apply. Ceilings are always on, in both states.
 
+**Sessions.** With distribution on, each agent is one session: the `x-claude-code-session-id` header (Claude) or `session-id` (Codex). A session counts as one active agent on its account for `sessionActiveSec` seconds after its last request (editable in the panel, default 600, 0 = ignore sessions), even while idle between requests, and it stays on that account until it expires, the account reaches `limitUtilization` or becomes unavailable. A new session goes to the enabled account with the fewest active agents. `activeAgents` in the read API includes these sessions. Requests without a session id keep the in-flight count. Sessions live in memory (per process, lost on restart).
+
 Switching takes effect on the next request; requests already running are not touched.
 
 ## Ceiling (teto)

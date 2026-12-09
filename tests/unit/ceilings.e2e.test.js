@@ -185,3 +185,60 @@ describe("distribution switch (mocked upstream)", () => {
     expect(count()[0]).toBeLessThanOrEqual(1);
   });
 });
+
+const setUsage = (a, b, c) => { Object.assign(usage, { [conns.gapsgames.id]: { "5h": a, "7d": a }, [conns.Pessoal.id]: { "5h": b, "7d": b }, [conns.Beyond.id]: { "5h": c, "7d": c } }); bal.__setUsageFetcher(async (x) => usage[x.id]); };
+describe("sessions: one agent = one session (mocked upstream)", () => {
+  const sessionCalls = async (sid, header = "x-claude-code-session-id") => {
+    const res = await handleChat(new Request("http://localhost/v1/chat/completions", {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${keys.main}`, [header]: sid },
+      body: JSON.stringify({ model: "claude/claude-sonnet-4-5", stream: true, messages: [{ role: "user", content: "hi" }] }),
+    }));
+    await res.body?.cancel().catch(() => {}); // the agent goes idle: nothing in flight, the session remains
+    await new Promise((r) => setTimeout(r, 5));
+    return upstream.calls.at(-1).token;
+  };
+  const even = (counts) => Math.max(...counts) - Math.min(...counts) <= 1;
+
+  it("7 idle-between-requests agents spread 3/2/2 and each keeps its account", async () => {
+    await reset({ distribution: true, sessionActiveSec: 600 });
+    bal.__clearSessions();
+    setUsage(10, 10, 10);
+    const first = {};
+    for (let i = 0; i < 7; i++) first[i] = await sessionCalls(`s${i}`, i % 2 ? "session-id" : "x-claude-code-session-id");
+    expect(even(names.map((n) => Object.values(first).filter((t) => t === `tok-${n}`).length))).toBe(true);
+    for (let round = 0; round < 2; round++) for (let i = 0; i < 7; i++) expect(await sessionCalls(`s${i}`, i % 2 ? "session-id" : "x-claude-code-session-id")).toBe(first[i]);
+  });
+
+  it("an expired session stops counting (window comes from the panel)", async () => {
+    await reset({ distribution: true, sessionActiveSec: 1 });
+    bal.__clearSessions();
+    for (let i = 0; i < 3; i++) await sessionCalls(`e${i}`);
+    await new Promise((r) => setTimeout(r, 1100));
+    expect(bal.getLoad(conns.gapsgames.id) + bal.getLoad(conns.Pessoal.id) + bal.getLoad(conns.Beyond.id)).toBe(0);
+  });
+
+  it("switching on in use: new agents balance on top of the existing ones; off goes back to the old flow", async () => {
+    await reset({ distribution: false, sessionActiveSec: 600 });
+    bal.__clearSessions();
+    setUsage(10, 10, 10);
+    expect(await sessionCalls("a")).toBe("tok-gapsgames");  // old flow: tie, preference
+    expect(await sessionCalls("b")).toBe("tok-gapsgames");  // old flow ignores sessions
+    await putRouting(new Request("http://x/api/settings/routing", { method: "PUT", body: JSON.stringify({ distribution: true }) }));
+    // agents already running are seen again on their next request; from then on they spread
+    const after = [await sessionCalls("a"), await sessionCalls("b"), await sessionCalls("c")];
+    expect(new Set(after).size).toBe(3);
+    expect(await sessionCalls("a")).toBe(after[0]); // and stay put
+  });
+
+  it("a session whose account is full moves to another account", async () => {
+    await reset({ distribution: true, sessionActiveSec: 600 });
+    bal.__clearSessions();
+    setUsage(10, 10, 10);
+    const t1 = await sessionCalls("m");
+    const id = Object.values(conns).find((c) => `tok-${Object.keys(conns).find((n) => conns[n] === c)}` === t1).id;
+    usage[id] = { "5h": 100, "7d": 100 };
+    bal.__setUsageFetcher(async (x) => usage[x.id]);
+    expect(await sessionCalls("m")).not.toBe(t1);
+  });
+});

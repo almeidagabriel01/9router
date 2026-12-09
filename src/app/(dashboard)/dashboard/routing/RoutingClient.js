@@ -195,6 +195,7 @@ export default function RoutingClient() {
           {num("usageTtlSec")}
           {num("usageColdWaitMs")}
           {num("agentActiveSec")}
+          {num("sessionActiveSec")}
           {num("agentLeakMin")}
           {num("configCacheSec")}
           {num("refreshSec")}

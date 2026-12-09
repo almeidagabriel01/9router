@@ -157,7 +157,7 @@ export async function getProviderCredentials(provider, excludeConnectionIds = nu
     // Key pin (apiKeyId -> connection) and usage balancing (claude/codex); see docs/account-routing.md
     if (!connection) {
       const apiKeyId = options?.apiKey ? (await getApiKeyByKey(options.apiKey))?.id || null : null;
-      const picked = await selectConnection(providerId, availableConnections, { apiKeyId });
+      const picked = await selectConnection(providerId, availableConnections, { apiKeyId, sessionId: options?.sessionId || null });
       if (picked.connection) {
         connection = picked.connection;
         log.info("AUTH", `${provider} | ${picked.reason} → ${connection.id?.slice(0, 8)}`);
