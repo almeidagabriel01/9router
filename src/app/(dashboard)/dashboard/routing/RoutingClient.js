@@ -283,7 +283,7 @@ export default function RoutingClient() {
       <Card title="Modelo e esforço por provedor" subtitle="Vale para as contas do provedor que não têm ajuste próprio. Teto: acima dele o pedido é rebaixado; abaixo passa como veio.">
         <div className="flex flex-col gap-3 text-sm">
           {providers.map((p) => (
-            <div key={p} className="grid grid-cols-1 sm:grid-cols-[8rem_1.5fr_1.5fr_9rem_9rem] gap-2 items-center">
+            <div key={p} className="grid grid-cols-1 sm:grid-cols-[6rem_minmax(0,1fr)_minmax(0,1fr)_minmax(0,9rem)_minmax(0,9rem)] gap-2 items-center">
               <span className="font-medium">{p}</span>
               <input className={field} placeholder="Modelos permitidos (vazio = qualquer)" aria-label={`Modelos permitidos de ${p}`} value={csv(pcfg(p).models)}
                 onChange={(e) => setPcfg(p, { models: parseCsv(e.target.value) })} />
