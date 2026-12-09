@@ -1,4 +1,5 @@
-import { extractThinking, stripThinkingSuffix } from "../translator/concerns/thinkingUnified.js";
+import { extractThinking, stripThinkingSuffix, parseSuffix } from "../translator/concerns/thinkingUnified.js";
+import { effortToBudget } from "../translator/concerns/thinking.js";
 
 export const ACCOUNT_EFFORTS = ["low", "medium", "high", "xhigh"];
 
@@ -24,3 +25,52 @@ export function applyAccountEffort(body, effort, sourceFormat) {
   if (sourceFormat === "openai-responses") return { ...body, reasoning: { ...body.reasoning, effort } };
   return { ...body, reasoning_effort: effort };
 }
+
+// ---- ceilings (routing.perConnection/perProvider maxModel + maxEffort) ----
+const EFFORT_ORDER = ["minimal", "low", "medium", "high", "xhigh", "max"];
+const rankOf = (e) => EFFORT_ORDER.indexOf(String(e ?? "").toLowerCase());
+
+// Lower one effort string to the cap; none/off/auto/unknown values are left alone.
+const lowered = (value, cap) => (rankOf(value) > rankOf(cap) ? cap : value);
+
+// Position of `model` among the provider's tiers (lowest to highest), or -1 if it matches none.
+export function tierRank(tiers, model) {
+  const m = norm(model);
+  return (tiers || []).findIndex((t) => t && m.includes(String(t).toLowerCase()));
+}
+
+// Model ceiling: returns the ceiling model when `model` ranks above it, else `model` unchanged.
+// A model or ceiling outside the tiers cannot be compared, so it is left alone.
+export function capModel(model, maxModel, tiers) {
+  if (!maxModel) return model;
+  const cap = tierRank(tiers, maxModel), cur = tierRank(tiers, model);
+  return cap >= 0 && cur > cap ? maxModel : model;
+}
+
+// Effort ceiling on what the client sent (any wire shape) and on a `model(level)` suffix.
+export function capEffort(body, maxEffort) {
+  if (rankOf(maxEffort) < 0 || !body || typeof body !== "object") return body;
+  const next = { ...body };
+  const oc = body.output_config?.effort;
+  if (typeof oc === "string") next.output_config = { ...body.output_config, effort: lowered(oc, maxEffort) };
+  const re = body.reasoning?.effort;
+  if (typeof re === "string") next.reasoning = { ...body.reasoning, effort: lowered(re, maxEffort) };
+  if (typeof body.reasoning_effort === "string") next.reasoning_effort = lowered(body.reasoning_effort, maxEffort);
+  const budget = Number(body.thinking?.budget_tokens);
+  const maxBudget = effortToBudget(maxEffort);
+  if (Number.isFinite(budget) && maxBudget && budget > maxBudget) next.thinking = { ...body.thinking, budget_tokens: maxBudget };
+  return next;
+}
+
+// Same ceiling for the thinking suffix of a model id: "gpt-5(xhigh)" -> "gpt-5(high)".
+export function capModelSuffix(model, maxEffort) {
+  const { cleanModel, override } = parseSuffix(model);
+  if (!override || rankOf(maxEffort) < 0) return model;
+  if (override.mode === "level" && rankOf(override.level) > rankOf(maxEffort)) return `${cleanModel}(${maxEffort})`;
+  const maxBudget = effortToBudget(maxEffort);
+  if (override.mode === "budget" && maxBudget && override.budget > maxBudget) return `${cleanModel}(${maxBudget})`;
+  return model;
+}
+
+// Lower the account default effort to the ceiling too.
+export const minEffort = (effort, maxEffort) => (rankOf(maxEffort) < 0 || !effort ? effort : lowered(effort, maxEffort));

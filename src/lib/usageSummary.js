@@ -1,5 +1,5 @@
 // Per-account usage summary for external consumers (Orca bar). Pure builder + thin loader.
-import { normalizeRouting, effectiveFor } from "@/lib/routingSchema.js";
+import { normalizeRouting, effectiveFor, ceilingFor } from "@/lib/routingSchema.js";
 
 const WINDOW_KEYS = {
   claude: { "5h": "session (5h)", "7d": "weekly (7d)" },
@@ -37,7 +37,7 @@ export function buildSummary({ connections, usageById = {}, byAccount = {}, load
       const byId = { "5h": w5h, "7d": w7d };
       const eff = effectiveFor(routing, c.id);
       const known = eff.windows.map((id) => byId[id]?.usedPercent).filter((v) => v !== undefined);
-      const assumed = routing.balancedProviders.includes(c.provider) ? routing.unknownUsage : 0;
+      const assumed = (routing.balancedProviders.includes("*") || routing.balancedProviders.includes(c.provider)) ? routing.unknownUsage : 0;
       const peak = known.length ? Math.max(...known) : assumed;
       let status = "ok";
       if (isLocked(c, now) || peak >= eff.limitUtilization) status = "limitado";
@@ -55,13 +55,22 @@ export function buildSummary({ connections, usageById = {}, byAccount = {}, load
         // Keep `effective` for the rest of the routing policy contract.
         maxUtilization: eff.maxUtilization,
         effective: eff,
+        ceiling: ceilingFor(routing, c.id, c.provider, c.name),
       };
     });
-  const { maxUtilization, limitUtilization, minAgentsOnHot, tieBand, unknownUsage, usageTtlSec, agentActiveSec, windows, criteria, balancedProviders } = routing;
+  const providers = [...new Set(accounts.map((a) => a.provider))].map((provider) => {
+    const mine = accounts.filter((a) => a.provider === provider);
+    const { model, effort } = ceilingFor(routing, null, provider);
+    return { provider, ceiling: { model, effort }, accounts: mine.length, activeAgents: mine.reduce((n, a) => n + a.activeAgents, 0), available: mine.some((a) => a.status !== "limitado"), alternatives: routing.providerAlternatives[provider] || [] };
+  });
+  const { maxUtilization, limitUtilization, minAgentsOnHot, tieBand, unknownUsage, usageTtlSec, agentActiveSec, windows, criteria, balancedProviders, distribution } = routing;
   return {
     generatedAt: new Date(now).toISOString(),
     maxUtilization,
-    parameters: { maxUtilization, limitUtilization, minAgentsOnHot, tieBand, unknownUsage, usageTtlSec, agentActiveSec, windows, criteria, balancedProviders },
+    parameters: { maxUtilization, limitUtilization, minAgentsOnHot, tieBand, unknownUsage, usageTtlSec, agentActiveSec, windows, criteria, balancedProviders, distribution },
     accounts,
+    providers,
+    modelTiers: routing.modelTiers,
+    providerAlternatives: routing.providerAlternatives,
   };
 }

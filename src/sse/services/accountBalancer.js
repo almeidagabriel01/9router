@@ -1,7 +1,7 @@
 import { getClaudeUsage } from "open-sse/services/usage/claude.js";
 import { getCodexUsage } from "open-sse/services/usage/codex.js";
 import { getRoutingSettings } from "@/lib/routingSettings.js";
-import { effectiveFor, normalizeRouting } from "@/lib/routingSchema.js";
+import { effectiveFor, normalizeRouting, BALANCEABLE_PROVIDERS } from "@/lib/routingSchema.js";
 
 // Last rule read; lets the sync helpers (acquireLoad/getLoad) follow the panel without awaiting.
 let lastRouting = normalizeRouting({});
@@ -79,7 +79,7 @@ export function windowsFromQuotas(provider, quotas) {
 }
 
 async function defaultUsageFetcher(conn, routing) {
-  if (!conn.accessToken || conn.authType === "apikey") return null;
+  if (!["claude", "codex"].includes(conn.provider) || !conn.accessToken || conn.authType === "apikey") return null; // only these have a usage reader
   const usage = conn.provider === "codex"
     ? await getCodexUsage(conn.accessToken)
     : await getClaudeUsage(conn.accessToken, null, { maxAgeMs: (routing?.usageTtlSec ?? 60) * 1000 });
@@ -138,8 +138,10 @@ export function pickByUsage(conns, { windows, load, routing }) {
     return { c, u, eff, load: load(c.id), rank: prefRank(c, routing), hot: u >= eff.maxUtilization };
   });
   const key = { usage: band, load: (r) => r.load, preference: (r) => r.rank };
+  // Distribution on: fewest active agents decides first, so agents spread evenly; usage still skips hot accounts.
+  const criteria = routing.distribution ? ["load", ...routing.criteria.filter((k) => k !== "load")] : routing.criteria;
   const cmp = (a, b) => {
-    for (const k of routing.criteria) { const d = key[k](a) - key[k](b); if (d) return d; }
+    for (const k of criteria) { const d = key[k](a) - key[k](b); if (d) return d; }
     return a.u - b.u;
   };
   const keepAlive = rows.filter((r) => r.hot && r.u < r.eff.limitUtilization && r.load < r.eff.minAgentsOnHot);
@@ -149,13 +151,18 @@ export function pickByUsage(conns, { windows, load, routing }) {
   return best?.c || null;
 }
 
+// Distribution off = the original flow (only the providers with a usage reader, as listed).
+export const isBalanced = (routing, providerId) => routing.balancedProviders.includes(providerId)
+  || (routing.distribution && routing.balancedProviders.includes("*"))
+  || (routing.balancedProviders.includes("*") && BALANCEABLE_PROVIDERS.includes(providerId));
+
 // ---- entry point used by auth.js ----
 export async function selectConnection(providerId, available, { apiKeyId = null } = {}) {
   const routing = track(await getRoutingSettings());
   const pinnedId = apiKeyId ? routing.pinned[apiKeyId] : null;
   const pinned = pinnedId && available.find((c) => c.id === pinnedId);
   if (pinned) return { connection: pinned, reason: "pinned" };
-  if (!routing.balancedProviders.includes(providerId)) return { connection: null };
+  if (!isBalanced(routing, providerId)) return { connection: null };
   const windows = new Map();
   await Promise.all(available.map(async (c) => windows.set(c.id, await getUsage(c, routing))));
   return { connection: pickByUsage(available, { windows, load: getLoad, routing }), reason: "usage" };
@@ -165,7 +172,7 @@ export async function selectConnection(providerId, available, { apiKeyId = null 
 export async function describeLoad(connections) {
   const routing = track(await getRoutingSettings());
   return Promise.all(connections.map(async (c) => {
-    const w = routing.balancedProviders.includes(c.provider) ? await getUsage(c, routing) : null;
+    const w = isBalanced(routing, c.provider) ? await getUsage(c, routing) : null;
     const eff = effectiveFor(routing, c.id);
     const max = w ? utilizationOf(w, routing, c.id) : null;
     return {

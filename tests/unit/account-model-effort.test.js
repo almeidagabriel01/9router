@@ -34,7 +34,7 @@ describe("account policy", () => {
   });
   it("sanitizes the panel payload", () => {
     const { patch } = validateRoutingPatch({ evil: 1, perConnection: { a: { models: [" m ", 3, ""], effort: null }, b: "x" }, pinned: { k: "a", z: 1 } });
-    expect(patch).toEqual({ perConnection: { a: { models: ["m"], effort: null, maxUtilization: null, minAgentsOnHot: null, windows: null } }, pinned: { k: "a" } });
+    expect(patch).toEqual({ perConnection: { a: { models: ["m"], effort: null, maxModel: null, maxEffort: null, maxUtilization: null, minAgentsOnHot: null, windows: null } }, pinned: { k: "a" } });
   });
 });
 

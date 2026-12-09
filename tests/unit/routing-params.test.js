@@ -44,9 +44,9 @@ describe("schema", () => {
   });
   it("per-provider model/effort is the fallback of the account's own", () => {
     const r = R({ perProvider: { claude: { models: ["haiku"], effort: "low" } }, perConnection: { a: { effort: "high" } } });
-    expect(policyFor(r, "a", "claude")).toEqual({ models: ["haiku"], effort: "high" });
-    expect(policyFor(r, "b", "claude")).toEqual({ models: ["haiku"], effort: "low" });
-    expect(policyFor(r, "b", "codex")).toEqual({ models: [], effort: null });
+    expect(policyFor(r, "a", "claude")).toMatchObject({ models: ["haiku"], effort: "high" });
+    expect(policyFor(r, "b", "claude")).toMatchObject({ models: ["haiku"], effort: "low" });
+    expect(policyFor(r, "b", "codex")).toMatchObject({ models: [], effort: null });
   });
 });
 

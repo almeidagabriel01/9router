@@ -2,7 +2,7 @@
 
 import { useState, useEffect, useCallback, useRef } from "react";
 import { Card, Button } from "@/shared/components";
-import { NUMBER_PARAMS, EFFORTS, WINDOW_IDS, BALANCEABLE_PROVIDERS, CRITERIA } from "@/lib/routingSchema.js";
+import { NUMBER_PARAMS, EFFORTS, WINDOW_IDS, CRITERIA } from "@/lib/routingSchema.js";
 
 const field = "px-2 py-1 rounded-md border border-border-subtle bg-surface text-sm";
 const CRITERIA_LABEL = { usage: "Uso (menor primeiro)", load: "Menos agentes ativos", preference: "Ordem de preferência" };
@@ -103,12 +103,16 @@ export default function RoutingClient() {
   const set = (patch) => setR((p) => ({ ...p, ...patch }));
   const label = (c) => `${c.name || c.email || c.id} (${c.provider})`;
   const connLabel = (id) => { const c = conns.find((x) => x.id === id); return c ? label(c) : id; };
-  const cfg = (id) => r.perConnection[id] || { models: [], effort: null, maxUtilization: null, minAgentsOnHot: null, windows: null };
+  const cfg = (id) => r.perConnection[id] || { models: [], effort: null, maxModel: null, maxEffort: null, maxUtilization: null, minAgentsOnHot: null, windows: null };
   const setCfg = (id, patch) => set({ perConnection: { ...r.perConnection, [id]: { ...cfg(id), ...patch } } });
-  const pcfg = (id) => r.perProvider[id] || { models: [], effort: null };
+  const pcfg = (id) => r.perProvider[id] || { models: [], effort: null, maxModel: null, maxEffort: null };
   const setPcfg = (id, patch) => set({ perProvider: { ...r.perProvider, [id]: { ...pcfg(id), ...patch } } });
   const order = [...r.preference.filter((id) => conns.some((c) => c.id === id)), ...conns.map((c) => c.id).filter((id) => !r.preference.includes(id))];
   const providers = [...new Set(conns.map((c) => c.provider))];
+  const csv = (v) => (v || []).join(", ");
+  const parseCsv = (t) => t.split(",").map((m) => m.trim()).filter(Boolean);
+  const setMap = (k, p, text) => { const next = { ...r[k] }; const list = parseCsv(text); if (list.length) next[p] = list; else delete next[p]; set({ [k]: next }); };
+  const allBalanced = r.balancedProviders.includes("*");
   const dirty = JSON.stringify(r) !== saved;
   const numBad = Object.entries(NUMBER_PARAMS).some(([k, p]) => r[k] === "" || !(Number(r[k]) >= p.min && Number(r[k]) <= p.max));
   const overBad = Object.entries(r.perConnection).some(([, c]) => ["maxUtilization", "minAgentsOnHot"].some((k) => c[k] !== null && c[k] !== "" && !(Number(c[k]) >= NUMBER_PARAMS[k].min && Number(c[k]) <= NUMBER_PARAMS[k].max)));
@@ -130,6 +134,13 @@ export default function RoutingClient() {
 
   return (
     <div className="flex flex-col gap-6 max-w-5xl">
+      <Card title="Distribuição entre contas e provedores" subtitle="Ligada: espalha agentes e subagentes por igual entre as contas disponíveis (menos agentes primeiro), balanceia qualquer provedor marcado abaixo e usa as alternativas quando um provedor esgota. Desligada: o 9router segue o fluxo original.">
+        <label className="flex items-center gap-2 text-sm font-medium">
+          <input type="checkbox" role="switch" aria-label="Distribuição entre contas" checked={r.distribution === true} onChange={(e) => set({ distribution: e.target.checked })} />
+          {r.distribution ? "Ligada" : "Desligada"}
+        </label>
+      </Card>
+
       <Card title="Regra de uso" subtitle="Escolhe a conta pelo uso das janelas de 5h e 7d. Os valores abaixo são editáveis e valem na próxima requisição.">
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-5">
           {num("maxUtilization")}
@@ -158,14 +169,18 @@ export default function RoutingClient() {
           <div className="flex flex-col gap-1">
             <span className="font-medium">Provedores balanceados por uso</span>
             <div className="flex gap-3 pt-1">
-              {BALANCEABLE_PROVIDERS.map((p) => (
+              <label className="flex items-center gap-1">
+                <input type="checkbox" checked={allBalanced} onChange={(e) => set({ balancedProviders: e.target.checked ? ["*"] : def.balancedProviders })} />
+                Todos
+              </label>
+              {!allBalanced && providers.map((p) => (
                 <label key={p} className="flex items-center gap-1">
                   <input type="checkbox" checked={r.balancedProviders.includes(p)} onChange={(e) => set({ balancedProviders: e.target.checked ? [...r.balancedProviders, p] : r.balancedProviders.filter((x) => x !== p) })} />
                   {p}
                 </label>
               ))}
             </div>
-            <span className="text-xs text-text-muted">Os demais seguem a estratégia normal (preencher primeiro / rodízio).</span>
+            <span className="text-xs text-text-muted">Distribui os pedidos e agentes entre as contas. Sem leitura de uso (só Claude e Codex têm), vale a carga e depois a preferência. Os demais seguem a estratégia normal.</span>
           </div>
         </div>
       </Card>
@@ -210,7 +225,7 @@ export default function RoutingClient() {
         </div>
       </Card>
 
-      <Card title="Ajustes por conta" subtitle="Vazio = usa o valor global. Teto, mínimo de agentes, janelas, modelos permitidos e esforço padrão (quando o cliente não manda).">
+      <Card title="Ajustes por conta" subtitle="Vazio = usa o valor global. Teto de uso, modelo e esforço máximos, mínimo de agentes, janelas, modelos permitidos e esforço padrão (quando o cliente não manda).">
         <div className="flex flex-col gap-4 text-sm">
           {conns.map((c) => {
             const o = cfg(c.id); const l = live[c.id];
@@ -240,9 +255,22 @@ export default function RoutingClient() {
                     </select>
                   </label>
                 </div>
+                <div className="flex flex-wrap items-center gap-3">
+                  <label className="flex items-center gap-1">Modelo máximo
+                    <input className={`${field} w-56`} placeholder={`Provedor: ${r.perProvider[c.provider]?.maxModel || "sem teto"}`} aria-label={`Modelo máximo de ${c.name || c.id}`}
+                      value={o.maxModel || ""} onChange={(e) => setCfg(c.id, { maxModel: e.target.value.trim() || null })} />
+                  </label>
+                  <label className="flex items-center gap-1">Esforço máximo
+                    <select className={field} aria-label={`Esforço máximo de ${c.name || c.id}`} value={o.maxEffort || ""} onChange={(e) => setCfg(c.id, { maxEffort: e.target.value || null })}>
+                      <option value="">Provedor: {EFFORT_LABEL[r.perProvider[c.provider]?.maxEffort] || "sem teto"}</option>
+                      {EFFORTS.map((x) => <option key={x} value={x}>{EFFORT_LABEL[x]}</option>)}
+                    </select>
+                  </label>
+                  {l?.ceiling && <span className="text-xs text-text-muted">Teto efetivo: {l.ceiling.model || "sem modelo"} · {EFFORT_LABEL[l.ceiling.effort] || "sem esforço"}</span>}
+                </div>
                 <input className={field} placeholder="Modelos permitidos, separados por vírgula (vazio = qualquer)" value={o.models.join(", ")}
                   onChange={(e) => setCfg(c.id, { models: e.target.value.split(",").map((m) => m.trim()).filter(Boolean) })} />
-                {(o.maxUtilization !== null || o.minAgentsOnHot !== null || o.windows || o.effort || o.models.length > 0) && (
+                {(o.maxUtilization !== null || o.minAgentsOnHot !== null || o.windows || o.effort || o.maxModel || o.maxEffort || o.models.length > 0) && (
                   <Button size="sm" variant="ghost" onClick={() => { const next = { ...r.perConnection }; delete next[c.id]; set({ perConnection: next }); }}>Restaurar padrão desta conta</Button>
                 )}
               </div>
@@ -252,17 +280,63 @@ export default function RoutingClient() {
         </div>
       </Card>
 
-      <Card title="Modelo e esforço por provedor" subtitle="Vale para as contas do provedor que não têm ajuste próprio.">
+      <Card title="Modelo e esforço por provedor" subtitle="Vale para as contas do provedor que não têm ajuste próprio. Teto: acima dele o pedido é rebaixado; abaixo passa como veio.">
         <div className="flex flex-col gap-3 text-sm">
           {providers.map((p) => (
-            <div key={p} className="grid grid-cols-1 sm:grid-cols-[8rem_2fr_9rem] gap-2 items-center">
+            <div key={p} className="grid grid-cols-1 sm:grid-cols-[8rem_1.5fr_1.5fr_9rem_9rem] gap-2 items-center">
               <span className="font-medium">{p}</span>
-              <input className={field} placeholder="Modelos permitidos (vazio = qualquer)" value={pcfg(p).models.join(", ")}
-                onChange={(e) => setPcfg(p, { models: e.target.value.split(",").map((m) => m.trim()).filter(Boolean) })} />
-              <select className={field} value={pcfg(p).effort || ""} onChange={(e) => setPcfg(p, { effort: e.target.value || null })}>
+              <input className={field} placeholder="Modelos permitidos (vazio = qualquer)" aria-label={`Modelos permitidos de ${p}`} value={csv(pcfg(p).models)}
+                onChange={(e) => setPcfg(p, { models: parseCsv(e.target.value) })} />
+              <input className={field} placeholder="Modelo máximo (vazio = sem teto)" aria-label={`Modelo máximo de ${p}`} value={pcfg(p).maxModel || ""}
+                onChange={(e) => setPcfg(p, { maxModel: e.target.value.trim() || null })} />
+              <select className={field} aria-label={`Esforço máximo de ${p}`} value={pcfg(p).maxEffort || ""} onChange={(e) => setPcfg(p, { maxEffort: e.target.value || null })}>
+                <option value="">Sem teto de esforço</option>
+                {EFFORTS.map((x) => <option key={x} value={x}>Máx. {EFFORT_LABEL[x]}</option>)}
+              </select>
+              <select className={field} aria-label={`Esforço padrão de ${p}`} value={pcfg(p).effort || ""} onChange={(e) => setPcfg(p, { effort: e.target.value || null })}>
                 <option value="">Padrão do cliente</option>
                 {EFFORTS.map((x) => <option key={x} value={x}>{EFFORT_LABEL[x]}</option>)}
               </select>
+            </div>
+          ))}
+        </div>
+      </Card>
+
+      <Card title="Teto por nome da conta" subtitle="Vale para a conta com esse nome (sem diferenciar maiúsculas, acentos e pontuação), mesmo que ainda não esteja conectada. O ajuste da própria conta tem prioridade; o provedor vem depois.">
+        <div className="flex flex-col gap-3 text-sm">
+          {Object.entries(r.perName).map(([n, c]) => (
+            <div key={n} className="grid grid-cols-1 sm:grid-cols-[10rem_1.5fr_9rem_6rem] gap-2 items-center">
+              <span className="font-medium">{n}</span>
+              <input className={field} placeholder="Modelo máximo" aria-label={`Modelo máximo de ${n}`} value={c.maxModel || ""}
+                onChange={(e) => set({ perName: { ...r.perName, [n]: { ...c, maxModel: e.target.value.trim() || null } } })} />
+              <select className={field} aria-label={`Esforço máximo de ${n}`} value={c.maxEffort || ""} onChange={(e) => set({ perName: { ...r.perName, [n]: { ...c, maxEffort: e.target.value || null } } })}>
+                <option value="">Sem teto de esforço</option>
+                {EFFORTS.map((x) => <option key={x} value={x}>Máx. {EFFORT_LABEL[x]}</option>)}
+              </select>
+              <Button size="sm" variant="ghost" onClick={() => { const next = { ...r.perName }; delete next[n]; set({ perName: next }); }}>Remover</Button>
+            </div>
+          ))}
+          <form className="flex items-center gap-2" onSubmit={(e) => {
+            e.preventDefault();
+            const n = new FormData(e.currentTarget).get("nome")?.toString().trim().toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/[^a-z0-9]+/g, " ").trim();
+            if (n && !r.perName[n]) set({ perName: { ...r.perName, [n]: { models: [], effort: null, maxModel: null, maxEffort: null } } });
+            e.currentTarget.reset();
+          }}>
+            <input name="nome" className={field} placeholder="Nome da conta (ex.: Pessoal Claude)" aria-label="Nome da conta" />
+            <Button size="sm" type="submit">Adicionar</Button>
+          </form>
+        </div>
+      </Card>
+
+      <Card title="Ordem dos modelos e alternativas entre provedores" subtitle="A ordem diz qual modelo é maior (para aplicar o teto). A alternativa recebe o pedido quando o provedor fica sem conta.">
+        <div className="flex flex-col gap-3 text-sm">
+          {providers.map((p) => (
+            <div key={p} className="grid grid-cols-1 sm:grid-cols-[8rem_1fr_1fr] gap-2 items-center">
+              <span className="font-medium">{p}</span>
+              <input className={field} placeholder="Do menor ao maior: haiku, sonnet, opus" aria-label={`Ordem dos modelos de ${p}`} defaultValue={csv(r.modelTiers[p])}
+                key={`t-${p}-${saved}`} onBlur={(e) => setMap("modelTiers", p, e.target.value)} />
+              <input className={field} placeholder="Alternativas em ordem: claude/claude-sonnet-4-5" aria-label={`Alternativas de ${p}`} defaultValue={csv(r.providerAlternatives[p])}
+                key={`a-${p}-${saved}`} onBlur={(e) => setMap("providerAlternatives", p, e.target.value)} />
             </div>
           ))}
         </div>

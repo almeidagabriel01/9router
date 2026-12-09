@@ -30,7 +30,8 @@ import { releaseWhenDone } from "../services/accountBalancer.js";
 import { getKeyAccessContext, enforceKeyAccess, filterAdapterModels } from "../services/keyAccess.js";
 import { getRoutingSettings } from "@/lib/routingSettings.js";
 import { policyFor } from "@/lib/routingSchema.js";
-import { isModelAllowed } from "open-sse/services/accountPolicy.js";
+import { isModelAllowed, capModel, capModelSuffix, minEffort } from "open-sse/services/accountPolicy.js";
+import { resolveProviderId } from "@/shared/constants/providers.js";
 import { resolveSmartChoice } from "../services/systemoneRouter.js";
 
 /**
@@ -194,7 +195,7 @@ export async function handleChat(request, clientRawRequest = null) {
 /**
  * Handle single model chat request
  */
-async function handleSingleModelChat(body, modelStr, clientRawRequest = null, request = null, apiKey = null, requestedModel = null) {
+async function handleSingleModelChat(body, modelStr, clientRawRequest = null, request = null, apiKey = null, requestedModel = null, visited = new Set()) {
   const modelInfo = await getModelInfo(modelStr);
 
   // If provider is null, this might be a combo name - check and handle
@@ -267,7 +268,24 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
     return errorResponse(HTTP_STATUS.BAD_REQUEST, "Invalid model format");
   }
 
-  const { provider, model } = modelInfo;
+  const { provider } = modelInfo;
+  const baseModel = modelInfo.model;
+  let model = baseModel;
+  visited.add(resolveProviderId(provider));
+
+  // Provider ran out of accounts: try the configured alternatives (routing.providerAlternatives) in order.
+  const orElse = async (fallback) => {
+    const rt = await getRoutingSettings();
+    const alts = rt.distribution ? rt.providerAlternatives?.[provider] || [] : [];
+    for (const alt of alts) {
+      const altProvider = resolveProviderId(alt.split("/")[0]);
+      if (visited.has(altProvider)) continue;
+      log.warn("FALLBACK", `⇄ ${provider} has no account left → ${alt}`);
+      const res = await handleSingleModelChat(body, alt, clientRawRequest, request, apiKey, null, visited);
+      if (res?.ok) return res;
+    }
+    return fallback;
+  };
 
   // Routing shown in the unified "▶" line (client model → provider/model)
 
@@ -281,6 +299,7 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
   let lastHeaders = null;
 
   while (true) {
+    model = baseModel; // each account applies its own ceiling to the requested model
     const credentials = await getProviderCredentials(provider, excludeConnectionIds, model, { requestedModel: requestedModel || model, apiKey, trackLoad: true });
 
     // All accounts unavailable
@@ -289,18 +308,25 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
         const errorMsg = lastError || credentials.lastError || "Unavailable";
         const status = HTTP_STATUS.SERVICE_UNAVAILABLE;
         log.warn("CHAT", `[${provider}/${model}] ${errorMsg} (${credentials.retryAfterHuman})`);
-        return unavailableResponse(status, `[${provider}/${model}] ${errorMsg}`, credentials.retryAfter, credentials.retryAfterHuman, lastHeaders);
+        return orElse(unavailableResponse(status, `[${provider}/${model}] ${errorMsg}`, credentials.retryAfter, credentials.retryAfterHuman, lastHeaders));
       }
       if (excludeConnectionIds.size === 0) {
         log.warn("AUTH", `No active credentials for provider: ${provider}`);
-        return errorResponse(HTTP_STATUS.NOT_FOUND, `No active credentials for provider: ${provider}`);
+        return orElse(errorResponse(HTTP_STATUS.NOT_FOUND, `No active credentials for provider: ${provider}`));
       }
       log.warn("CHAT", "No more accounts available", { provider });
-      return errorResponse(lastStatus || HTTP_STATUS.SERVICE_UNAVAILABLE, lastError || "All accounts unavailable", lastHeaders);
+      return orElse(errorResponse(lastStatus || HTTP_STATUS.SERVICE_UNAVAILABLE, lastError || "All accounts unavailable", lastHeaders));
     }
 
     // Per-account policy from the routing panel: model allow-list and default effort.
-    const accountCfg = policyFor(await getRoutingSettings(), credentials.connectionId, provider);
+    const routingNow = await getRoutingSettings();
+    const accountCfg = policyFor(routingNow, credentials.connectionId, provider, credentials._connection?.name);
+    // Ceiling: a model above the account's maxModel runs as the ceiling model; effort is capped in chatCore.
+    const capped = capModelSuffix(capModel(model, accountCfg.maxModel, routingNow.modelTiers?.[provider]), accountCfg.maxEffort);
+    if (capped !== model) {
+      log.info("CHAT", `ACC:${credentials.connectionName} ceiling: ${provider}/${model} → ${capped}`);
+      model = capped;
+    }
     if (!isModelAllowed(accountCfg, model, requestedModel, `${provider}/${model}`)) {
       log.warn("CHAT", `ACC:${credentials.connectionName} does not allow ${provider}/${model} → NEXT ACCOUNT`);
       credentials.releaseLoad?.(); // the slot was reserved at selection; this account will not run it
@@ -356,7 +382,8 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
       pxpipeTransform: chatSettings.pxpipeEnabled ? await getPxpipeTransform() : null,
       onPxpipeEvent: appendPxpipeEvent,
       providerThinking,
-      accountEffort: accountCfg?.effort || null,
+      accountEffort: minEffort(accountCfg?.effort || null, accountCfg?.maxEffort),
+      effortCap: accountCfg?.maxEffort || null,
       // Per-provider user overrides (custom headers / connect timeout) from settings
       providerOverrides: (chatSettings.providerOverrides || {})[provider] || null,
       // Detect source format by endpoint + body

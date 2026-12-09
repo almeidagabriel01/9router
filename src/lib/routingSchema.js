@@ -29,17 +29,29 @@ export const ROUTING_DEFAULTS = Object.freeze({
   preference: [],
   pinned: {},
   perConnection: {},
+  distribution: false, // on: spread agents evenly (load first), balance any provider, allow provider alternatives. off: the original flow
   perProvider: {},
+  perName: {}, // normalized connection name -> { maxModel, maxEffort }; holds a ceiling for an account not connected yet
+  modelTiers: { claude: ["haiku", "sonnet", "opus"] }, // provider -> name fragments, lowest to highest
+  providerAlternatives: {}, // provider -> ["provider/model", ...] tried when the provider has no account left
 });
 
 const obj = (v) => (v && typeof v === "object" && !Array.isArray(v) ? v : {});
 const strings = (a) => (Array.isArray(a) ? a.filter((x) => typeof x === "string" && x.trim()).map((x) => x.trim()) : []);
 const clamp = (v, d, min, max) => { const n = Number(v); return v !== null && v !== "" && Number.isFinite(n) ? Math.min(max, Math.max(min, n)) : d; };
+// lower case, no accents or punctuation: "Pessoal Claude" == "pessoal-claude"
+export const normName = (n) => String(n ?? "").normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+const mapOfLists = (m) => Object.fromEntries(Object.entries(obj(m)).map(([k, v]) => [k, strings(v)]).filter(([k, v]) => k && v.length));
 const pick = (a, allowed) => [...new Set(strings(a).filter((x) => allowed.includes(x)))];
 
 function normPolicy(c, perAccount) {
   const x = obj(c);
-  const out = { models: strings(x.models), effort: EFFORTS.includes(x.effort) ? x.effort : null };
+  const out = {
+    models: strings(x.models),
+    effort: EFFORTS.includes(x.effort) ? x.effort : null,
+    maxModel: typeof x.maxModel === "string" && x.maxModel.trim() ? x.maxModel.trim() : null,
+    maxEffort: EFFORTS.includes(x.maxEffort) ? x.maxEffort : null,
+  };
   if (perAccount) {
     for (const k of ["maxUtilization", "minAgentsOnHot"]) {
       const p = NUMBER_PARAMS[k];
@@ -59,14 +71,17 @@ export function normalizeRouting(raw) {
   if (out.limitUtilization < out.maxUtilization) out.limitUtilization = out.maxUtilization;
   const w = pick(r.windows, WINDOW_IDS);
   out.windows = w.length ? w : [...ROUTING_DEFAULTS.windows];
-  const bp = Array.isArray(r.balancedProviders) ? pick(r.balancedProviders, BALANCEABLE_PROVIDERS) : [...BALANCEABLE_PROVIDERS];
-  out.balancedProviders = bp;
+  out.balancedProviders = Array.isArray(r.balancedProviders) ? [...new Set(strings(r.balancedProviders))] : [...BALANCEABLE_PROVIDERS];
   const cr = pick(r.criteria, CRITERIA);
   out.criteria = [...cr, ...CRITERIA.filter((c) => !cr.includes(c))];
   out.preference = strings(r.preference);
   out.pinned = Object.fromEntries(Object.entries(obj(r.pinned)).filter(([k, v]) => k && typeof v === "string" && v));
   out.perConnection = Object.fromEntries(Object.entries(obj(r.perConnection)).map(([id, c]) => [id, normPolicy(c, true)]));
   out.perProvider = Object.fromEntries(Object.entries(obj(r.perProvider)).map(([id, c]) => [id, normPolicy(c, false)]));
+  out.distribution = r.distribution === true;
+  out.perName = Object.fromEntries(Object.entries(obj(r.perName)).map(([n, c]) => [normName(n), normPolicy(c, false)]).filter(([n]) => n));
+  out.modelTiers = "modelTiers" in r ? mapOfLists(r.modelTiers) : structuredClone(ROUTING_DEFAULTS.modelTiers);
+  out.providerAlternatives = mapOfLists(r.providerAlternatives);
   return out;
 }
 
@@ -93,7 +108,19 @@ export function validateRoutingPatch(body) {
   };
   checkList("windows", "Janelas", WINDOW_IDS);
   if (Array.isArray(patch.windows) && !patch.windows.length) { errors.push("Janelas: marque pelo menos uma."); delete patch.windows; }
-  checkList("balancedProviders", "Provedores balanceados", BALANCEABLE_PROVIDERS);
+  if ("distribution" in body) {
+    if (typeof body.distribution !== "boolean") errors.push("Distribuição: use ligado ou desligado.");
+    else patch.distribution = body.distribution;
+  }
+  if ("balancedProviders" in body) {
+    if (!Array.isArray(body.balancedProviders)) errors.push("Provedores balanceados: envie uma lista (use \"*\" para todos).");
+    else patch.balancedProviders = [...new Set(strings(body.balancedProviders))];
+  }
+  for (const key of ["modelTiers", "providerAlternatives"]) {
+    if (!(key in body)) continue;
+    if (!body[key] || typeof body[key] !== "object" || Array.isArray(body[key])) errors.push(`${key}: formato inválido.`);
+    else patch[key] = mapOfLists(body[key]);
+  }
   if ("criteria" in body) {
     const c = strings(body.criteria);
     if (c.length !== CRITERIA.length || CRITERIA.some((x) => !c.includes(x))) errors.push(`Ordem dos critérios: use ${CRITERIA.join(", ")} sem repetir.`);
@@ -111,7 +138,13 @@ export function validateRoutingPatch(body) {
     for (const [id, c] of Object.entries(body[key])) {
       if (!c || typeof c !== "object") continue;
       if (c.effort && !EFFORTS.includes(c.effort)) errors.push(`Esforço de ${id}: use ${EFFORTS.join(", ")}.`);
-      const entry = { models: strings(c.models), effort: EFFORTS.includes(c.effort) ? c.effort : null };
+      if (c.maxEffort && !EFFORTS.includes(c.maxEffort)) errors.push(`Esforço máximo de ${id}: use ${EFFORTS.join(", ")}.`);
+      const entry = {
+        models: strings(c.models),
+        effort: EFFORTS.includes(c.effort) ? c.effort : null,
+        maxModel: typeof c.maxModel === "string" && c.maxModel.trim() ? c.maxModel.trim() : null,
+        maxEffort: EFFORTS.includes(c.maxEffort) ? c.maxEffort : null,
+      };
       if (perAccount) {
         for (const k of ["maxUtilization", "minAgentsOnHot"]) {
           if (c[k] === null || c[k] === undefined || c[k] === "") { entry[k] = null; continue; }
@@ -129,6 +162,8 @@ export function validateRoutingPatch(body) {
   };
   policies("perConnection", true);
   policies("perProvider", false);
+  policies("perName", false);
+  if (patch.perName) patch.perName = Object.fromEntries(Object.entries(patch.perName).map(([n, c]) => [normName(n), c]).filter(([n]) => n));
   const mx = patch.maxUtilization, lm = patch.limitUtilization;
   if (mx !== undefined && lm !== undefined && mx > lm) errors.push("Teto de uso não pode passar do limite (conta cheia).");
   return { patch, errors };
@@ -147,8 +182,23 @@ export function effectiveFor(routing, connectionId) {
 }
 
 // Allowed models / default effort for a connection: its own, else its provider's.
-export function policyFor(routing, connectionId, provider) {
-  const c = routing.perConnection?.[connectionId] || {};
+// Ceilings: connection id, then connection name (perName), then provider.
+export function policyFor(routing, connectionId, provider, name = null) {
+  const c = { ...(routing.perName?.[normName(name)] || {}), ...Object.fromEntries(Object.entries(routing.perConnection?.[connectionId] || {}).filter(([, v]) => v !== null && !(Array.isArray(v) && !v.length))) };
   const p = routing.perProvider?.[provider] || {};
-  return { models: c.models?.length ? c.models : p.models || [], effort: c.effort || p.effort || null };
+  return {
+    models: c.models?.length ? c.models : p.models || [],
+    effort: c.effort || p.effort || null,
+    maxModel: c.maxModel || p.maxModel || null,
+    maxEffort: c.maxEffort || p.maxEffort || null,
+  };
+}
+
+// Where the effective ceiling comes from, for the panel and the read API.
+export function ceilingFor(routing, connectionId, provider, name = null) {
+  const c = { ...(routing.perName?.[normName(name)] || {}), ...Object.fromEntries(Object.entries(routing.perConnection?.[connectionId] || {}).filter(([, v]) => v !== null)) };
+  const p = routing.perProvider?.[provider] || {};
+  const { maxModel, maxEffort } = policyFor(routing, connectionId, provider, name);
+  const source = connectionId && (routing.perConnection?.[connectionId]?.maxModel || routing.perConnection?.[connectionId]?.maxEffort) ? "connection" : c.maxModel || c.maxEffort ? "name" : p.maxModel || p.maxEffort ? "provider" : "none";
+  return { model: maxModel, effort: maxEffort, source };
 }
