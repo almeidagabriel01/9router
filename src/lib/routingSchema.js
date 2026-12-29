@@ -5,6 +5,17 @@ export const EFFORTS = ["low", "medium", "high", "xhigh"];
 export const WINDOW_IDS = ["5h", "7d"];
 export const BALANCEABLE_PROVIDERS = ["claude", "codex"]; // the ones with a usage reader
 export const CRITERIA = ["usage", "load", "preference"];
+export const TASK_CLASSES = ["simple", "normal", "hard"];
+export const AUTO_MODEL_DEFAULTS = Object.freeze({
+  classifierModel: "claude-haiku-5-5", // empty = text rules only
+  classifierTimeoutMs: 2000,
+  classes: {
+    simple: { model: "claude-haiku-5-5", effort: "medium" },
+    normal: { model: "claude-sonnet-5-6", effort: "medium" },
+    hard: { model: "claude-opus-5-6", effort: "medium" },
+  },
+});
+export const CLASSIFIER_TIMEOUT = { min: 200, max: 10000 };
 
 // key -> { def, min, max, unit, label, help, perAccount }
 export const NUMBER_PARAMS = {
@@ -30,6 +41,9 @@ export const ROUTING_DEFAULTS = Object.freeze({
   preference: [],
   pinned: {},
   perConnection: {},
+  autoModel: false, // on: 9router picks model and effort once per agent session (src/sse/services/autoModel.js)
+  autoModelConfig: AUTO_MODEL_DEFAULTS,
+  drain: false, // with distribution off: one account at a time, preference order, until its limit
   distribution: false, // on: spread agents evenly (load first), balance any provider, allow provider alternatives. off: the original flow
   perProvider: {},
   perName: {}, // normalized connection name -> { maxModel, maxEffort }; holds a ceiling for an account not connected yet
@@ -64,6 +78,20 @@ function normPolicy(c, perAccount) {
   return out;
 }
 
+const modelName = (v) => (typeof v === "string" ? v.trim().slice(0, 200) : "");
+export function normalizeAutoModel(raw) {
+  const r = obj(raw);
+  const d = AUTO_MODEL_DEFAULTS;
+  return {
+    classifierModel: typeof r.classifierModel === "string" ? modelName(r.classifierModel) : d.classifierModel,
+    classifierTimeoutMs: clamp(r.classifierTimeoutMs, d.classifierTimeoutMs, CLASSIFIER_TIMEOUT.min, CLASSIFIER_TIMEOUT.max),
+    classes: Object.fromEntries(TASK_CLASSES.map((k) => {
+      const c = obj(obj(r.classes)[k]);
+      return [k, { model: modelName(c.model) || d.classes[k].model, effort: EFFORTS.includes(c.effort) ? c.effort : d.classes[k].effort }];
+    })),
+  };
+}
+
 // Tolerant read: anything invalid falls back to the default, numbers are clamped.
 export function normalizeRouting(raw) {
   const r = obj(raw);
@@ -80,6 +108,9 @@ export function normalizeRouting(raw) {
   out.perConnection = Object.fromEntries(Object.entries(obj(r.perConnection)).map(([id, c]) => [id, normPolicy(c, true)]));
   out.perProvider = Object.fromEntries(Object.entries(obj(r.perProvider)).map(([id, c]) => [id, normPolicy(c, false)]));
   out.distribution = r.distribution === true;
+  out.drain = r.drain === true && !out.distribution;
+  out.autoModel = r.autoModel === true;
+  out.autoModelConfig = normalizeAutoModel(r.autoModelConfig);
   out.perName = Object.fromEntries(Object.entries(obj(r.perName)).map(([n, c]) => [normName(n), normPolicy(c, false)]).filter(([n]) => n));
   out.modelTiers = "modelTiers" in r ? mapOfLists(r.modelTiers) : structuredClone(ROUTING_DEFAULTS.modelTiers);
   out.providerAlternatives = mapOfLists(r.providerAlternatives);
@@ -109,9 +140,18 @@ export function validateRoutingPatch(body) {
   };
   checkList("windows", "Janelas", WINDOW_IDS);
   if (Array.isArray(patch.windows) && !patch.windows.length) { errors.push("Janelas: marque pelo menos uma."); delete patch.windows; }
-  if ("distribution" in body) {
-    if (typeof body.distribution !== "boolean") errors.push("Distribuição: use ligado ou desligado.");
-    else patch.distribution = body.distribution;
+  for (const [key, label] of [["distribution", "Distribuição"], ["drain", "Uma conta por vez"], ["autoModel", "Modelo automático"]]) {
+    if (!(key in body)) continue;
+    if (typeof body[key] !== "boolean") errors.push(`${label}: use ligado ou desligado.`);
+    else patch[key] = body[key];
+  }
+  if ("autoModelConfig" in body) {
+    const c = body.autoModelConfig;
+    const t = Number(c?.classifierTimeoutMs);
+    if (!c || typeof c !== "object" || Array.isArray(c)) errors.push("Modelo automático: formato inválido.");
+    else if (!(t >= CLASSIFIER_TIMEOUT.min && t <= CLASSIFIER_TIMEOUT.max)) errors.push(`Tempo do classificador: use um valor entre ${CLASSIFIER_TIMEOUT.min} e ${CLASSIFIER_TIMEOUT.max} ms.`);
+    else if (TASK_CLASSES.some((k) => !modelName(c.classes?.[k]?.model) || !EFFORTS.includes(c.classes?.[k]?.effort))) errors.push(`Modelo automático: informe modelo e esforço (${EFFORTS.join(", ")}) de cada classe.`);
+    else patch.autoModelConfig = normalizeAutoModel(c);
   }
   if ("balancedProviders" in body) {
     if (!Array.isArray(body.balancedProviders)) errors.push("Provedores balanceados: envie uma lista (use \"*\" para todos).");

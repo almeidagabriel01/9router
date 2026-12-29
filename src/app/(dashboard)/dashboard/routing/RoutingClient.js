@@ -2,9 +2,10 @@
 
 import { useState, useEffect, useCallback, useRef } from "react";
 import { Card, Button } from "@/shared/components";
-import { NUMBER_PARAMS, EFFORTS, WINDOW_IDS, CRITERIA } from "@/lib/routingSchema.js";
+import { NUMBER_PARAMS, EFFORTS, WINDOW_IDS, CRITERIA, TASK_CLASSES, CLASSIFIER_TIMEOUT } from "@/lib/routingSchema.js";
 
 const field = "px-2 py-1 rounded-md border border-border-subtle bg-surface text-sm";
+const CLASS_LABEL = { simple: "Simples", normal: "Normal", hard: "Difícil" };
 const CRITERIA_LABEL = { usage: "Uso (menor primeiro)", load: "Menos agentes ativos", preference: "Ordem de preferência" };
 const STATUS_STYLE = { ok: "text-green-600", evitado: "text-amber-600", limitado: "text-red-600" };
 const STATUS_LABEL = { ok: "ok", evitado: "evitado", limitado: "limitado" };
@@ -117,6 +118,10 @@ export default function RoutingClient() {
   const numBad = Object.entries(NUMBER_PARAMS).some(([k, p]) => r[k] === "" || !(Number(r[k]) >= p.min && Number(r[k]) <= p.max));
   const overBad = Object.entries(r.perConnection).some(([, c]) => ["maxUtilization", "minAgentsOnHot"].some((k) => c[k] !== null && c[k] !== "" && !(Number(c[k]) >= NUMBER_PARAMS[k].min && Number(c[k]) <= NUMBER_PARAMS[k].max)));
   const crossBad = Number(r.maxUtilization) > Number(r.limitUtilization);
+  const auto = r.autoModelConfig;
+  const setAuto = (patch) => set({ autoModelConfig: { ...auto, ...patch } });
+  const setClass = (k, patch) => setAuto({ classes: { ...auto.classes, [k]: { ...auto.classes[k], ...patch } } });
+  const autoBad = !(auto.classifierTimeoutMs >= CLASSIFIER_TIMEOUT.min && auto.classifierTimeoutMs <= CLASSIFIER_TIMEOUT.max) || TASK_CLASSES.some((k) => !auto.classes[k].model.trim());
 
   const send = async (body, okMsg) => {
     setStatus("Salvando...");
@@ -139,6 +144,35 @@ export default function RoutingClient() {
           <input type="checkbox" role="switch" aria-label="Distribuição entre contas" checked={r.distribution === true} onChange={(e) => set({ distribution: e.target.checked })} />
           {r.distribution ? "Ligada" : "Desligada"}
         </label>
+        <label className="flex items-center gap-2 text-sm mt-3">
+          <input type="checkbox" role="switch" aria-label="Uma conta por vez" disabled={r.distribution === true} checked={!r.distribution && r.drain === true} onChange={(e) => set({ drain: e.target.checked })} />
+          Uma conta por vez: usa a primeira da preferência até o limite, depois a próxima (só com a distribuição desligada).
+        </label>
+      </Card>
+
+      <Card title="Modelo automático" subtitle="Ligado: o 9router escolhe modelo e esforço de cada agente no primeiro pedido e mantém até o fim da sessão, ignorando o modelo pedido pelo cliente. Os tetos das contas continuam valendo.">
+        <div className="flex flex-col gap-3 text-sm">
+          <label className="flex items-center gap-2 font-medium">
+            <input type="checkbox" role="switch" aria-label="Modelo automático" checked={r.autoModel === true} onChange={(e) => set({ autoModel: e.target.checked })} />
+            {r.autoModel ? "Ligado" : "Desligado"}
+          </label>
+          {TASK_CLASSES.map((k) => (
+            <div key={k} className="flex flex-wrap items-center gap-2">
+              <span className="w-20 font-medium">{CLASS_LABEL[k]}</span>
+              <input className={`${field} w-64`} aria-label={`Modelo para tarefa ${CLASS_LABEL[k]}`} value={auto.classes[k].model} onChange={(e) => setClass(k, { model: e.target.value })} />
+              <select className={field} aria-label={`Esforço para tarefa ${CLASS_LABEL[k]}`} value={auto.classes[k].effort} onChange={(e) => setClass(k, { effort: e.target.value })}>
+                {EFFORTS.map((x) => <option key={x} value={x}>{EFFORT_LABEL[x]}</option>)}
+              </select>
+            </div>
+          ))}
+          <label className="flex flex-wrap items-center gap-2">Modelo que classifica
+            <input className={`${field} w-64`} placeholder="Vazio = só regras de texto" value={auto.classifierModel} onChange={(e) => setAuto({ classifierModel: e.target.value })} />
+          </label>
+          <label className="flex flex-wrap items-center gap-2">Tempo máximo do classificador (ms)
+            <input type="number" min={CLASSIFIER_TIMEOUT.min} max={CLASSIFIER_TIMEOUT.max} className={`${field} w-28`} value={auto.classifierTimeoutMs} onChange={(e) => setAuto({ classifierTimeoutMs: e.target.value === "" ? "" : Number(e.target.value) })} />
+          </label>
+          <span className="text-xs text-text-muted">Modelo sem provedor (ex.: claude-opus-5-6) vale só para agentes Claude. Para trocar também Codex ou outros, escreva provedor/modelo.</span>
+        </div>
       </Card>
 
       <Card title="Regra de uso" subtitle="Escolhe a conta pelo uso das janelas de 5h e 7d. Os valores abaixo são editáveis e valem na próxima requisição.">
@@ -344,9 +378,9 @@ export default function RoutingClient() {
       </Card>
 
       <div className="flex flex-wrap items-center gap-3 sticky bottom-0 bg-bg py-3">
-        <Button onClick={save} disabled={!dirty || numBad || overBad || crossBad}>Salvar</Button>
+        <Button onClick={save} disabled={!dirty || numBad || overBad || crossBad || autoBad}>Salvar</Button>
         <Button variant="ghost" onClick={resetAll}>Restaurar tudo ao padrão</Button>
-        <span className="text-sm text-text-muted" role="status">{numBad || overBad || crossBad ? "Corrija os campos em vermelho para salvar." : status}</span>
+        <span className="text-sm text-text-muted" role="status">{numBad || overBad || crossBad || autoBad ? "Corrija os campos em vermelho para salvar." : status}</span>
       </div>
     </div>
   );

@@ -21,12 +21,15 @@ import { augmentModelsWithCapacityAdapter, withCapacityAdapterStripping, getActi
 import { handleBypassRequest } from "open-sse/utils/bypassHandler.js";
 import { HTTP_STATUS } from "open-sse/config/runtimeConfig.js";
 import { detectFormatByEndpoint } from "open-sse/translator/formats.js";
+import { detectFormat } from "open-sse/services/provider.js";
 import { resolveSessionIdentity } from "open-sse/utils/sessionManager.js";
 import * as log from "../utils/logger.js";
 import { updateProviderCredentials, checkAndRefreshToken } from "../services/tokenRefresh.js";
 import { getProjectIdForConnection } from "open-sse/services/projectId.js";
 import { stripModelContextMarker } from "open-sse/utils/modelMarkers.js";
-import { releaseWhenDone } from "../services/accountBalancer.js";
+import { releaseWhenDone, noteAgent } from "../services/accountBalancer.js";
+import { resolveAutoModel, agentIdentity, isInternalRequest } from "../services/autoModel.js";
+import { extractThinking } from "open-sse/translator/concerns/thinkingUnified.js";
 import { getKeyAccessContext, enforceKeyAccess, filterAdapterModels } from "../services/keyAccess.js";
 import { getRoutingSettings } from "@/lib/routingSettings.js";
 import { policyFor } from "@/lib/routingSchema.js";
@@ -60,7 +63,7 @@ export async function handleChat(request, clientRawRequest = null) {
   // Claude Code marks a 1M-context request as `<model>[1m]`; the marker matches
   // no combo, alias or provider/model pair, so it must not reach resolution.
   // The capability travels in the anthropic-beta header, forwarded as-is.
-  const { model: modelStr, contextMarker } = stripModelContextMarker(body.model);
+  let { model: modelStr, contextMarker } = stripModelContextMarker(body.model);
   if (contextMarker) body.model = modelStr;
 
   const session = resolveSessionIdentity({ headers: clientRawRequest?.headers, body });
@@ -108,6 +111,17 @@ export async function handleChat(request, clientRawRequest = null) {
   const userAgent = request?.headers?.get("user-agent") || "";
   const bypassResponse = handleBypassRequest(body, modelStr, userAgent, !!settings.ccFilterNaming);
   if (bypassResponse) return bypassResponse.response || bypassResponse;
+
+  // Automatic model mode: the session's own choice replaces the requested model.
+  const routing = await getRoutingSettings();
+  if (routing.autoModel) {
+    const sourceFormat = detectFormatByEndpoint(new URL(request.url).pathname, body) || detectFormat(body);
+    const auto = await resolveAutoModel({ headers: clientRawRequest?.headers, body, modelStr, routing, sourceFormat, keyAccess, apiKey });
+    if (auto) {
+      ({ body, modelStr } = auto);
+      contextMarker = null;
+    }
+  }
 
   const requiredCapabilities = detectRequiredCapabilities(body);
 
@@ -355,6 +369,15 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
 
     // Use shared chatCore
     const chatSettings = await getSettings().catch((e) => { releaseLoad(); throw e; });
+    const accountEffort = minEffort(accountCfg?.effort || null, accountCfg?.maxEffort);
+    // Status API: which agent runs what, where. Internal client calls are not the agent's model.
+    const agent = agentIdentity(clientRawRequest?.headers);
+    let releaseAgent = () => {};
+    if (agent && !isInternalRequest(clientRawRequest?.headers, body)) {
+      const effort = minEffort(extractThinking(body)?.level || accountEffort || null, accountCfg?.maxEffort);
+      releaseAgent = noteAgent(agent, { connectionId: credentials.connectionId, model, effort });
+    }
+    const release = () => { releaseLoad(); releaseAgent(); };
     const providerThinking = (chatSettings.providerThinking || {})[provider] || null;
     const result = await handleChatCore({
       body: { ...body, model: `${provider}/${model}` },
@@ -385,7 +408,7 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
       pxpipeTransform: chatSettings.pxpipeEnabled ? await getPxpipeTransform() : null,
       onPxpipeEvent: appendPxpipeEvent,
       providerThinking,
-      accountEffort: minEffort(accountCfg?.effort || null, accountCfg?.maxEffort),
+      accountEffort,
       effortCap: accountCfg?.maxEffort || null,
       // Per-provider user overrides (custom headers / connect timeout) from settings
       providerOverrides: (chatSettings.providerOverrides || {})[provider] || null,
@@ -403,11 +426,11 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
         // "Consecutive" strikes: a success clears the breaker for this pair.
         clearAntigravityStrikes(credentials.connectionId, model);
       }
-    }).catch((e) => { releaseLoad(); throw e; });
+    }).catch((e) => { release(); throw e; });
 
     // The agent slot stays reserved until the streamed body ends.
-    if (result.success) return releaseWhenDone(result.response, releaseLoad);
-    releaseLoad();
+    if (result.success) return releaseWhenDone(result.response, release);
+    release();
 
     // Antigravity 409/429: refresh live quota to get exact resetAt before locking
     let quotaResetMs = null;

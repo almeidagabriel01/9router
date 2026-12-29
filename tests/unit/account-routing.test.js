@@ -143,5 +143,8 @@ describe("windowsFromQuotas", () => {
     expect(bal.windowsFromQuotas("claude", { "session (5h)": { used: 12 }, "weekly (7d)": { used: 40 } })).toEqual(w(12, 40));
     expect(bal.windowsFromQuotas("codex", { session: { used: 3 }, weekly: { used: 70 } })).toEqual(w(3, 70));
     expect(bal.windowsFromQuotas("claude", {})).toBeNull();
+    const at = "2026-01-01T05:00:00.000Z";
+    expect(bal.windowsFromQuotas("claude", { "session (5h)": { used: 1, resetAt: at }, "weekly (7d)": { used: 2 } }).resets).toEqual({ "5h": at, "7d": null });
+    expect(bal.windowsFromQuotas("codex", { session: { used: 1 }, weekly: { used: 2, resetAt: at } }).resets).toEqual({ "5h": null, "7d": at });
   });
 });
