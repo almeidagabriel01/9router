@@ -28,3 +28,7 @@ Set on the panel's Routing Rule page. On, each agent session gets a model and ef
 from its task text (classifier model, else text rules), and keeps them. Account ceilings still apply.
 A model id without a provider replaces only Claude requests; write `provider/model` to move other clients too.
 Sessions already under way when the mode is switched on keep the model their client asked for.
+A choice is kept even if the panel changes later; turning the mode off clears all choices.
+A choice that no account's allow-list accepts is dropped and the client's model is used.
+A request for a combo name is only moved when the class model is written as `provider/model`.
+The classifier sees the first 4000 characters of the task, on the session's own provider (and pinned account) when the model has no provider.

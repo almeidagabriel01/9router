@@ -116,7 +116,7 @@ export async function handleChat(request, clientRawRequest = null) {
   const routing = await getRoutingSettings();
   if (routing.autoModel) {
     const sourceFormat = detectFormatByEndpoint(new URL(request.url).pathname, body) || detectFormat(body);
-    const auto = await resolveAutoModel({ headers: clientRawRequest?.headers, body, modelStr, routing, sourceFormat, keyAccess });
+    const auto = await resolveAutoModel({ headers: clientRawRequest?.headers, body, modelStr, routing, sourceFormat, keyAccess, apiKey });
     if (auto) {
       ({ body, modelStr } = auto);
       contextMarker = null;

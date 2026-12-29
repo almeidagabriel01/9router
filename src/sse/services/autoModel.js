@@ -13,7 +13,8 @@ import { translateRequest } from "open-sse/translator/index.js";
 import { getModelTargetFormat, PROVIDER_ID_TO_ALIAS } from "open-sse/config/providerModels.js";
 import { getTargetFormat } from "open-sse/services/provider.js";
 import { applyThinking } from "open-sse/translator/concerns/thinkingUnified.js";
-import { applyAccountEffort, isModelAllowed } from "open-sse/services/accountPolicy.js";
+import { applyAccountEffort, isModelAllowed, capModel } from "open-sse/services/accountPolicy.js";
+import { getProviderConnections } from "@/lib/localDb";
 import * as log from "../utils/logger.js";
 
 const CLAUDE_FAMILY = ["claude", "anthropic"];
@@ -35,7 +36,8 @@ export function isInternalRequest(headers, body) {
   if (cls === "auxiliary") return true;
   if (cls === "compaction") return false; // part of the conversation: runs on the session's model
   if (body?.tool_choice?.type === "tool" || body?.max_tokens <= 1) return true;
-  return !(Array.isArray(body?.tools) && body.tools.some(isClientTool));
+  const extra = Array.isArray(body?.input) ? body.input.flatMap((i) => (i?.type === "additional_tools" && Array.isArray(i.tools) ? i.tools : [])) : [];
+  return ![...(Array.isArray(body?.tools) ? body.tools : []), ...extra].some(isClientTool);
 }
 
 const items = (body) => (Array.isArray(body?.messages) ? body.messages : Array.isArray(body?.input) ? body.input : []);
@@ -59,10 +61,12 @@ export function taskText(body) {
 const HARD = /refactor|architect|migrat|race condition|deadlock|security|vulnerab|performance|root cause|redesign|refator|arquitet|migra[cç]|seguran[cç]a|desempenho|causa raiz/i;
 const SIMPLE = /\b(rename|typo|list|find|search|read|show|explain|format|summari[sz]e|status|renomear?|listar?|buscar?|procurar?|ler|leia|mostrar?|mostre|resumir|resuma)\b/i;
 
+const CHANGE = /\b(fix(?!\s+(a\s+|the\s+)?typo)|implement|add|create|build|debug|write|why|corrig\w*|corrij\w*|adicion\w*|cri[ae]r?|implemente)\b/i;
+
 export function classifyByRules(text) {
   if (!text) return "normal";
   if (HARD.test(text) || text.length > 2000) return "hard";
-  if (text.length < 200 && SIMPLE.test(text)) return "simple";
+  if (text.length < 200 && SIMPLE.test(text) && !CHANGE.test(text)) return "simple";
   return "normal";
 }
 
@@ -74,7 +78,8 @@ const INSTRUCTIONS = "You label a coding task by the cheapest model able to do i
 
 // Reply text from a JSON or SSE body, Claude or OpenAI shaped.
 function replyText(raw) {
-  const pick = (j) => (Array.isArray(j?.content) ? j.content.map((c) => c?.text || "").join("")
+  const pick = (j) => (Array.isArray((j?.response || j)?.candidates) ? (j.response || j).candidates[0]?.content?.parts?.map((p) => (p?.thought ? "" : p?.text || "")).join("") || ""
+    : Array.isArray(j?.content) ? j.content.map((c) => c?.text || "").join("")
     : j?.delta?.text || j?.choices?.[0]?.message?.content || j?.choices?.[0]?.delta?.content
       || (j?.type === "response.output_text.delta" ? j.delta : "") || "");
   try { return pick(JSON.parse(raw)); } catch { /* SSE */ }
@@ -84,11 +89,14 @@ function replyText(raw) {
 }
 
 // Goes straight to the executor: no request log, no request detail, no agent slot, no account lock.
-async function askClassifier(modelStr, text, routing, signal) {
+async function askClassifier(text, routing, signal, { apiKey, keyAccess, sessionId, claudeProvider }) {
+  const configured = routing.autoModelConfig.classifierModel;
+  const modelStr = !configured.includes("/") && claudeProvider ? `${claudeProvider}/${configured}` : configured;
+  if (keyAccess && await enforceKeyAccess(keyAccess, modelStr)) return null;
   const info = await getModelInfo(modelStr);
   if (!info?.provider) return null;
   const { provider, model } = info;
-  const credentials = await getProviderCredentials(provider, new Set(), model);
+  const credentials = await getProviderCredentials(provider, new Set(), model, { apiKey, sessionId: provider === claudeProvider ? sessionId : null });
   if (!credentials || credentials.allRateLimited) return null;
   if (!isModelAllowed(policyFor(routing, credentials.connectionId, provider, credentials._connection?.name), model, `${provider}/${model}`)) return null;
   const fresh = await checkAndRefreshToken(provider, credentials);
@@ -99,7 +107,11 @@ async function askClassifier(modelStr, text, routing, signal) {
   delete body._toolNameMap;
   delete body._customToolNames;
   body.model = model;
-  if (target === "claude") body.thinking = { type: "disabled" };
+  // Haiku answers with thinking off; newer Opus/Sonnet reject that, so they think briefly and need room for it.
+  if (target === "claude") {
+    if (/haiku/i.test(model)) body.thinking = { type: "disabled" };
+    else { delete body.thinking; body.max_tokens = 2048; body.output_config = { effort: "low" }; }
+  }
   const psd = fresh.providerSpecificData || {};
   const proxyOptions = Object.fromEntries(["connectionProxyEnabled", "connectionProxyUrl", "connectionNoProxy", "vercelRelayUrl", "strictProxy"].map((k) => [k, psd[k]]));
   const { response } = await getExecutor(provider).execute({ model, body, stream: false, credentials: fresh, signal, proxyOptions });
@@ -107,14 +119,14 @@ async function askClassifier(modelStr, text, routing, signal) {
   return replyText(await response.text()).toLowerCase().match(/\b(simple|normal|hard)\b/)?.[1] || null;
 }
 
-async function classify(text, routing) {
+async function classify(text, routing, context) {
   const { classifierModel, classifierTimeoutMs } = routing.autoModelConfig;
   if (text && classifierModel) {
     const abort = new AbortController();
     let timer;
     try {
       const answer = await Promise.race([
-        askClassifier(classifierModel, text, routing, abort.signal),
+        askClassifier(text, routing, abort.signal, context),
         new Promise((resolve) => { timer = setTimeout(() => resolve(null), classifierTimeoutMs); }),
       ]);
       if (TASK_CLASSES.includes(answer)) return { cls: answer, by: "classifier" };
@@ -136,10 +148,27 @@ export function withEffort(body, effort, sourceFormat, model) {
     delete next.output_config;
     applyThinking("claude", model, next, "claude", { mode: "level", level: effort, display });
     if (Object.keys(output).length) next.output_config = { ...output, ...next.output_config };
+    // Budget-based models: the budget must stay under max_tokens.
+    if (next.thinking?.budget_tokens >= next.max_tokens) {
+      if (next.max_tokens > 2048) next.thinking = { ...next.thinking, budget_tokens: next.max_tokens - 1024 };
+      else delete next.thinking;
+    }
     return next;
   }
   delete next.thinking;
   return applyAccountEffort(next, effort, sourceFormat);
+}
+
+// An account allow-list that excludes the choice on every account would fail the whole session.
+async function someAccountAllows(target, routing) {
+  const info = await getModelInfo(target);
+  if (!info?.provider) return true; // a combo: its members are checked one by one
+  const { provider, model } = info;
+  const accounts = await getProviderConnections({ provider, isActive: true });
+  return !accounts.length || accounts.some((c) => {
+    const policy = policyFor(routing, c.id, provider, c.displayName || c.name || c.email || c.id);
+    return isModelAllowed(policy, capModel(model, policy.maxModel, routing.modelTiers?.[provider]), target);
+  });
 }
 
 /**
@@ -148,7 +177,7 @@ export function withEffort(body, effort, sourceFormat, model) {
  * is never moved across providers unless the panel names the provider.
  * @returns {Promise<{ modelStr: string, body: object }|null>}
  */
-export async function resolveAutoModel({ headers, body, modelStr, routing, sourceFormat, keyAccess }) {
+export async function resolveAutoModel({ headers, body, modelStr, routing, sourceFormat, keyAccess, apiKey }) {
   try {
     const agent = agentIdentity(headers);
     if (!agent || isInternalRequest(headers, body)) return null;
@@ -161,7 +190,7 @@ export async function resolveAutoModel({ headers, body, modelStr, routing, sourc
       // Already talking: a fork carries its parent's conversation and takes the parent's choice;
       // anything else (mode just switched on, resumed session) keeps the client's model.
       if (inProgress(body)) return (agent.key !== agent.sessionId && await peekDecision(agent.sessionId)) || { cls: null };
-      const { cls, by } = await classify(taskText(body), routing);
+      const { cls, by } = await classify(taskText(body), routing, { apiKey, keyAccess, sessionId: agent.sessionId, claudeProvider: claudeClient ? provider : null });
       const { model, effort } = config.classes[cls];
       log.info("AUTO", `new agent: ${cls} (${by}) → ${model} · ${effort}`);
       return { cls, model, effort };
@@ -174,8 +203,14 @@ export async function resolveAutoModel({ headers, body, modelStr, routing, sourc
     }
     if (keyAccess && await enforceKeyAccess(keyAccess, target)) return null;
     const chosen = target.slice(target.indexOf("/") + 1);
+    if (!await someAccountAllows(target, routing)) return null;
     const next = { ...withEffort(body, decision.effort, sourceFormat, chosen), model: target };
     delete next.speed; // fast mode is per model; the chosen one may reject it
+    // Forced tool use is a 400 on current Opus/Sonnet/Fable.
+    if (!/haiku/i.test(chosen)) {
+      if (next.tool_choice?.type === "any") next.tool_choice = { ...next.tool_choice, type: "auto" };
+      else if (next.tool_choice === "required") next.tool_choice = "auto";
+    }
     return { modelStr: target, body: next };
   } catch (e) {
     log.warn("AUTO", `skipped: ${e?.name || "error"}`);

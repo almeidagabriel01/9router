@@ -15,7 +15,7 @@ vi.mock("open-sse/utils/proxyFetch.js", async (orig) => ({
   proxyAwareFetch: async (url, opts) => {
     const body = JSON.parse(opts.body);
     const isClassifier = JSON.stringify(body).includes("cheapest model able");
-    upstream.calls.push({ body, isClassifier });
+    upstream.calls.push({ body, isClassifier, token: String(opts.headers?.Authorization || opts.headers?.authorization || "").replace(/^Bearer /, "") });
     if (isClassifier) {
       if (upstream.classifier === "throw") throw new Error("boom");
       if (upstream.classifier === "hang") return new Promise(() => {});
@@ -194,6 +194,48 @@ describe("automatic model mode", () => {
     expect(asked()).toBe(0);
   });
 
+  it("an account allow-list without the chosen model keeps the client's model", async () => {
+    await on({ perProvider: { claude: { models: ["claude-sonnet-4-5", "claude-haiku-5-5"] } } });
+    const res = await chat();
+    expect(res.status).toBe(200);
+    expect(sent().model).toBe("claude-sonnet-4-5");
+  });
+
+  it("drops forced tool use and keeps the budget under max_tokens on the chosen model", async () => {
+    await on();
+    await chat({ tool_choice: { type: "any" } });
+    expect(sent().tool_choice.type).toBe("auto");
+    const body = withEffort({ max_tokens: 32000 }, "xhigh", "claude", "claude-sonnet-4-5");
+    expect(body.thinking.budget_tokens).toBeLessThan(32000);
+  });
+
+  it("a restricted key never sends its task to a classifier it may not call", async () => {
+    await on();
+    const limited = await db.createApiKey("auto-limited", "m1");
+    await db.updateApiKey(limited.id, { access: { restricted: true, allow: ["claude/claude-sonnet-4-5"] } });
+    const main = key;
+    key = limited.key;
+    const res = await chat();
+    key = main;
+    expect(res.status).toBe(200);
+    expect(asked()).toBe(0);
+    expect(sent().model).toBe("claude-sonnet-4-5");
+  });
+
+  it("the classifier follows the key's pinned account and disables thinking only on Haiku", async () => {
+    const { pinned } = { pinned: { [(await db.getApiKeyByKey(key)).id]: conns.b.id } };
+    await on({ pinned });
+    await chat();
+    const call = upstream.calls.find((c) => c.isClassifier);
+    expect(call.token).toBe("tok-b");
+    expect(call.body.thinking).toEqual({ type: "disabled" });
+    await on({ autoModelConfig: { classifierModel: "claude-sonnet-5-6" } });
+    await chat({ session: "s2" });
+    const other = upstream.calls.filter((c) => c.isClassifier).at(-1).body;
+    expect(other.thinking).toBeUndefined();
+    expect(other.output_config).toEqual({ effort: "low" });
+  });
+
   it("never logs the task text", async () => {
     const lines = [];
     const spies = ["log", "warn", "error", "info", "debug"].map((m) => vi.spyOn(console, m).mockImplementation((...a) => lines.push(a.join(" "))));
@@ -208,6 +250,8 @@ describe("automatic model mode", () => {
     expect(taskText({ messages: [{ role: "user", content: [{ type: "text", text: "<system-reminder>refactor all</system-reminder>" }, { type: "text", text: "fix typo" }] }] })).toBe("fix typo");
     expect(taskText({ input: [{ role: "user", content: [{ type: "input_text", text: "<environment_context>x</environment_context>" }, { type: "input_text", text: "do it" }] }] })).toBe("do it");
     expect([classifyByRules("fix typo"), classifyByRules("add a login form"), classifyByRules("migrate the database")]).toEqual(["simple", "normal", "hard"]);
+    expect(classifyByRules("Find why login fails and fix it")).toBe("normal");
+    expect(isInternalRequest({}, { tools: null, input: [{ type: "additional_tools", tools: [{ type: "function", name: "shell" }] }] })).toBe(false);
     expect(isInternalRequest({}, { tools: [{ type: "web_search_20250305", name: "web_search" }] })).toBe(true);
     expect(isInternalRequest({}, { tools: [{ type: "function", function: { name: "x" } }] })).toBe(false);
     expect(isInternalRequest({ "x-claude-code-request-class": "compaction" }, {})).toBe(false);
@@ -287,5 +331,15 @@ describe("Orca API", () => {
     expect((await api(accountApi, "PATCH", { active: "no" }, key, { id: conns.b.id })).status).toBe(400);
     expect((await api(accountApi, "PATCH", { active: false }, key, { id: "missing" })).status).toBe(404);
     expect((await api(accountApi, "PATCH", { active: false }, key, { id: conns.other.id })).status).toBe(404);
+  });
+});
+
+describe("middleware", () => {
+  it("lets /api/orca through to the route's own key check, and nothing that only shares the prefix", async () => {
+    const { proxy } = await import("../../src/dashboardGuard.js");
+    const call = (pathname) => proxy({ nextUrl: { pathname, searchParams: new URLSearchParams() }, headers: new Headers({ host: "router.example.invalid" }), cookies: { get: () => undefined }, url: `http://router.example.invalid${pathname}` });
+    await db.updateSettings({ requireLogin: true });
+    expect((await call("/api/orca/status")).status).toBe(200);
+    expect((await call("/api/orcaX")).status).toBe(401);
   });
 });
