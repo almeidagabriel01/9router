@@ -32,6 +32,7 @@ const PUBLIC_API_PATHS = [
   "/api/version",
   "/api/settings/require-login",
   "/api/accounts/load", // validates its own API key
+  "/api/orca", // each route requires a Bearer API key itself, loopback included
 ];
 
 // Public top-level prefixes (LLM API endpoints with their own API key auth).
