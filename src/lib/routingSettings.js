@@ -1,5 +1,6 @@
 import { getSettings, updateSettings } from "@/lib/localDb";
 import { normalizeRouting, ROUTING_DEFAULTS } from "@/lib/routingSchema.js";
+import { clearDecisions } from "@/lib/autoModelStore.js";
 
 // Rule for picking a Claude/Codex account by usage. Stored in the settings JSON under the
 // key "routing". Every number lives in routingSchema.js (defaults = first install only).
@@ -23,6 +24,8 @@ export async function updateRoutingSettings(patch) {
   const next = normalizeRouting({ ...(settings?.routing || {}), ...patch });
   await updateSettings({ routing: next });
   cache = null;
+  // Sessions running while the mode is off use the client's model; drop old choices so they are not switched back.
+  if (settings?.routing?.autoModel && !next.autoModel) await clearDecisions();
   return next;
 }
 
@@ -31,5 +34,6 @@ export async function resetRoutingSettings() {
   const next = normalizeRouting({});
   await updateSettings({ routing: next });
   cache = null;
+  await clearDecisions();
   return next;
 }

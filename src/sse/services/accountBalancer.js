@@ -61,7 +61,34 @@ export function sessionCount(connectionId, exceptSid = null) {
   for (const [sid, v] of sessions) if (v.id === connectionId && sid !== exceptSid) n++;
   return n;
 }
-export const __clearSessions = () => sessions.clear();
+export const __clearSessions = () => { sessions.clear(); agents.clear(); };
+
+// ---- agents seen per account, for GET /api/orca/status (any strategy) ----
+const agents = (globalThis.__9rAgents ||= new Map()); // agent key -> { sessionId, connectionId, model, effort, since, t, busy }
+const agentWindowMs = () => (lastRouting.sessionActiveSec || 600) * 1000;
+
+export function noteAgent({ key, sessionId }, { connectionId, model, effort }) {
+  const prev = agents.get(key);
+  const entry = { sessionId, connectionId, model, effort, since: prev?.since || new Date().toISOString(), t: Date.now(), busy: (prev?.busy || 0) + 1 };
+  agents.set(key, entry);
+  if (agents.size > 5000) agents.delete(agents.keys().next().value);
+  let done = false;
+  return () => {
+    if (done) return;
+    done = true;
+    const now = agents.get(key);
+    if (now) { now.busy = Math.max(0, now.busy - 1); now.t = Date.now(); }
+  };
+}
+
+export function listAgents(connectionId) {
+  for (const [key, a] of agents) {
+    const idle = Date.now() - a.t;
+    if (idle > (a.busy ? lastRouting.agentLeakMin * 60000 : agentWindowMs())) agents.delete(key);
+  }
+  return [...agents.values()].filter((a) => a.connectionId === connectionId)
+    .map(({ sessionId, model, effort, since }) => ({ sessionId, model, effort, since }));
+}
 
 export const getLoadSnapshot = () => Object.fromEntries([...new Set([...loadById.keys(), ...peaks.keys(), ...[...sessions.values()].map((v) => v.id)])].map((id) => [id, getLoad(id)]).filter(([, n]) => n > 0));
 
@@ -168,6 +195,14 @@ export function pickByUsage(conns, { windows, load, routing }) {
   return best?.c || null;
 }
 
+// Drain: the first account by preference that is under its limit; all at the limit -> least used.
+export function pickDrain(conns, { windows, routing }) {
+  const used = (c) => utilizationOf(windows.get(c.id), routing, c.id);
+  const ordered = [...conns].sort((a, b) => prefRank(a, routing) - prefRank(b, routing));
+  return ordered.find((c) => used(c) < effectiveFor(routing, c.id).limitUtilization)
+    || ordered.sort((a, b) => used(a) - used(b))[0] || null;
+}
+
 // Distribution off = the original flow (only the providers with a usage reader, as listed).
 export const isBalanced = (routing, providerId) => routing.balancedProviders.includes(providerId)
   || (routing.distribution && routing.balancedProviders.includes("*"))
@@ -179,6 +214,11 @@ export async function selectConnection(providerId, available, { apiKeyId = null,
   const pinnedId = apiKeyId ? routing.pinned[apiKeyId] : null;
   const pinned = pinnedId && available.find((c) => c.id === pinnedId);
   if (pinned) return { connection: pinned, reason: "pinned" };
+  if (routing.drain) {
+    const windows = new Map();
+    await Promise.all(available.map(async (c) => windows.set(c.id, await getUsage(c, routing))));
+    return { connection: pickDrain(available, { windows, routing }), reason: "drain" };
+  }
   if (!isBalanced(routing, providerId)) return { connection: null };
   const windows = new Map();
   await Promise.all(available.map(async (c) => windows.set(c.id, await getUsage(c, routing))));
