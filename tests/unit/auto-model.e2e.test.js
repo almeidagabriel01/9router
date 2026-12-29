@@ -67,7 +67,7 @@ beforeAll(async () => {
   conns.a = await db.createProviderConnection({ provider: "claude", authType: "oauth", name: "me@example.invalid", email: "me@example.invalid", accessToken: "tok-a", refreshToken: "r-a", isActive: true, priority: 1 });
   conns.b = await db.createProviderConnection({ provider: "claude", authType: "oauth", name: "Second", email: "two@example.invalid", accessToken: "tok-b", refreshToken: "r-b", isActive: true, priority: 2 });
   conns.other = await db.createProviderConnection({ provider: "openai", authType: "apikey", name: "k", apiKey: "tok-k", isActive: true, priority: 1 });
-  usage[conns.a.id] = { "5h": 10, "7d": 20 };
+  usage[conns.a.id] = { "5h": 10, "7d": 20, resets: { "5h": "2026-01-01T05:00:00.000Z", "7d": null } };
   usage[conns.b.id] = { "5h": 30, "7d": 40 };
   bal.__setUsageFetcher(async (c) => usage[c.id]);
   key = (await db.createApiKey("main", "m1")).key;
@@ -270,12 +270,13 @@ describe("strategy", () => {
     await api(settingsApi, "PATCH", { strategy: "drain" });
     let accounts = await tokens(3);
     expect(accounts.find((a) => a.id === conns.a.id).agents).toHaveLength(3);
+    const before = usage[conns.a.id];
     usage[conns.a.id] = { "5h": 100, "7d": 20 };
     bal.__setUsageFetcher(async (c) => usage[c.id]);
     bal.__clearSessions();
     accounts = await tokens(2);
     expect(accounts.find((a) => a.id === conns.b.id).agents).toHaveLength(2);
-    usage[conns.a.id] = { "5h": 10, "7d": 20 };
+    usage[conns.a.id] = before;
     bal.__setUsageFetcher(async (c) => usage[c.id]);
   });
 
@@ -294,10 +295,10 @@ describe("Orca API", () => {
     const res = await api(status, "GET");
     const j = await res.json();
     expect(res.status).toBe(200);
-    expect(j).toMatchObject({ version: 1, autoModel: true, strategy: "drain" });
+    expect(j).toMatchObject({ version: 1, autoModel: true, strategy: "spread" });
     const a = j.accounts.find((x) => x.id === conns.a.id);
-    expect(Object.keys(a).sort()).toEqual(["active", "agents", "id", "name", "provider", "usage5h", "usage7d"]);
-    expect(a).toMatchObject({ provider: "claude", active: true, usage5h: 10, usage7d: 20 });
+    expect(Object.keys(a).sort()).toEqual(["active", "agents", "id", "name", "provider", "resets5h", "resets7d", "usage5h", "usage7d"]);
+    expect(a).toMatchObject({ provider: "claude", active: true, usage5h: 10, usage7d: 20, resets5h: "2026-01-01T05:00:00.000Z", resets7d: null });
     expect(a.agents).toEqual([{ sessionId: "orca-1", model: "claude-opus-5-6", effort: "medium", since: expect.any(String) }]);
     expect(new Date(a.agents[0].since).toISOString()).toBe(a.agents[0].since);
     expect(j.accounts.map((x) => x.provider)).not.toContain("openai");
@@ -311,6 +312,31 @@ describe("Orca API", () => {
       expect((await api(accountApi, "PATCH", { active: false }, auth, { id: conns.a.id })).status).toBe(401);
     }
     expect((await getRoutingSettings()).autoModel).toBe(false);
+  });
+
+  it("says drain only when drain was chosen", async () => {
+    const strategy = async () => (await (await api(status, "GET")).json()).strategy;
+    expect(await strategy()).toBe("spread");
+    await api(settingsApi, "PATCH", { strategy: "drain" });
+    expect(await strategy()).toBe("drain");
+    await api(settingsApi, "PATCH", { strategy: "spread" });
+    expect(await strategy()).toBe("spread");
+    await updateRoutingSettings({ distribution: false }); // switched off on the panel
+    expect(await strategy()).toBe("spread");
+  });
+
+  it("refuses to switch off a provider's last active account, also with parallel requests", async () => {
+    const set = (c, active) => api(accountApi, "PATCH", { active }, key, { id: c.id });
+    const both = await Promise.all([set(conns.a, false), set(conns.b, false)]);
+    expect(both.map((r) => r.status).sort()).toEqual([200, 409]);
+    const refused = both.find((r) => r.status === 409);
+    expect(await refused.json()).toEqual({ error: "last_active_account" });
+    const accounts = (await (await api(status, "GET")).json()).accounts.filter((a) => a.provider === "claude");
+    expect(accounts.filter((a) => a.active)).toHaveLength(1);
+    const off = accounts.find((a) => !a.active);
+    expect(off).toMatchObject({ resets5h: null, resets7d: null });
+    expect((await set(off, false)).status).toBe(200); // already off: nothing to refuse
+    for (const c of [conns.a, conns.b]) expect((await set(c, true)).status).toBe(200);
   });
 
   it("a key restricted to some models cannot manage the router", async () => {

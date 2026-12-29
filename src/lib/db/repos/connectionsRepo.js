@@ -260,6 +260,21 @@ export async function createProviderConnection(data) {
 }
 
 // Critical: OAuth refresh token race — atomic merge inside transaction
+// Switches a connection off unless it is its provider's last active one. Check and write share one
+// transaction, so two parallel calls cannot leave the provider with none. Returns false when refused.
+export async function deactivateUnlessLast(id) {
+  const db = await getAdapter();
+  let ok = true;
+  db.transaction(() => {
+    const conn = rowToConn(db.get(`SELECT * FROM providerConnections WHERE id = ?`, [id]));
+    if (!conn?.isActive) return;
+    const other = db.get(`SELECT id FROM providerConnections WHERE provider = ? AND isActive = 1 AND id <> ? LIMIT 1`, [conn.provider, id]);
+    if (!other) { ok = false; return; }
+    upsert(db, { ...conn, isActive: false, updatedAt: new Date().toISOString() });
+  });
+  return ok;
+}
+
 export async function updateProviderConnection(id, data) {
   const db = await getAdapter();
   let result;

@@ -12,13 +12,18 @@ A key restricted to some models gets 403. No response carries tokens or emails.
 ```json
 {"version":1,"autoModel":false,"strategy":"drain","accounts":[
   {"id":"…","provider":"claude","name":"…","active":true,"usage5h":12,"usage7d":40,
+   "resets5h":"2026-01-01T05:00:00.000Z","resets7d":"2026-01-05T00:00:00.000Z",
    "agents":[{"sessionId":"…","model":"claude-sonnet-5-6","effort":"medium","since":"2026-01-01T00:00:00.000Z"}]}]}
 ```
 
 - `provider`: `claude`, `codex`, `antigravity` or `github`. Other providers are not listed.
 - `usage5h`, `usage7d`: percent used, or `null` when there is no reading (only Claude and Codex have one).
+- `resets5h`, `resets7d`: when each window resets, or `null` when the provider does not say.
+- `PATCH /api/orca/accounts/{id}` with `{"active": false}` on the provider's last active account answers
+  409 `{"error":"last_active_account"}` and changes nothing.
 - `spread` is the panel's distribution switch. `drain` uses the first account by preference until its limit, then the next.
-  A router that was never set through this API also reports `drain` when distribution is off, but keeps its usage-based pick.
+  `drain` is reported only after it was chosen, here or on the panel. With both switches off the router keeps its original
+  usage-based pick and reports `spread`, the closer of the two values; `PATCH {"strategy":"spread"}` turns real distribution on.
 - `agents`: agents seen on the account within the session window (Claude Code and Codex send a session id).
   Subagents share the `sessionId` of their session and appear as separate entries. The list is in memory and empties on restart.
 

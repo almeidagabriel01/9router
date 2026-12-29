@@ -1,5 +1,5 @@
 import { denied, orcaStatus, patchBody, reply, ORCA_PROVIDERS } from "@/lib/orcaApi.js";
-import { getProviderConnectionById, updateProviderConnection } from "@/lib/localDb";
+import { getProviderConnectionById, updateProviderConnection, deactivateUnlessLast } from "@/lib/localDb";
 
 export const dynamic = "force-dynamic";
 
@@ -11,6 +11,7 @@ export async function PATCH(request, { params }) {
   const { id } = await params;
   const connection = await getProviderConnectionById(id);
   if (!connection || !ORCA_PROVIDERS.includes(connection.provider)) return reply({ error: "Unknown account" }, 404);
-  await updateProviderConnection(id, { isActive: body.active });
+  if (body.active) await updateProviderConnection(id, { isActive: true });
+  else if (!(await deactivateUnlessLast(id))) return reply({ error: "last_active_account" }, 409);
   return reply(await orcaStatus());
 }

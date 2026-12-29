@@ -117,9 +117,12 @@ const pct = (q) => (q && Number.isFinite(q.used) ? q.used : null);
 
 export function windowsFromQuotas(provider, quotas) {
   if (!quotas) return null;
-  const five = provider === "claude" ? pct(quotas["session (5h)"]) : pct(quotas.session);
-  const seven = provider === "claude" ? pct(quotas["weekly (7d)"]) : pct(quotas.weekly);
-  return five === null && seven === null ? null : { "5h": five, "7d": seven };
+  const q5 = provider === "claude" ? quotas["session (5h)"] : quotas.session;
+  const q7 = provider === "claude" ? quotas["weekly (7d)"] : quotas.weekly;
+  const five = pct(q5), seven = pct(q7);
+  if (five === null && seven === null) return null;
+  const resets = { "5h": q5?.resetAt || null, "7d": q7?.resetAt || null };
+  return { "5h": five, "7d": seven, ...(resets["5h"] || resets["7d"] ? { resets } : {}) };
 }
 
 async function defaultUsageFetcher(conn, routing) {

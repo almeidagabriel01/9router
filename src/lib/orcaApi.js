@@ -44,8 +44,12 @@ export async function orcaStatus() {
       active,
       usage5h: usage?.["5h"] ?? null,
       usage7d: usage?.["7d"] ?? null,
+      resets5h: usage?.resets?.["5h"] ?? null,
+      resets7d: usage?.resets?.["7d"] ?? null,
       agents: listAgents(c.id),
     };
   }));
-  return { version: 1, autoModel: routing.autoModel, strategy: routing.distribution ? "spread" : "drain", accounts };
+  // "drain" only when it was chosen. The original usage-based pick has no value of its own in the
+  // contract and is reported as "spread": it moves work to the least used account.
+  return { version: 1, autoModel: routing.autoModel, strategy: routing.drain ? "drain" : "spread", accounts };
 }
