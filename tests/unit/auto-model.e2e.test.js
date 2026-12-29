@@ -43,6 +43,7 @@ const accountApi = await import("../../src/app/api/orca/accounts/[id]/route.js")
 
 const conns = {};
 const usage = {};
+const RESET_AT = new Date(Date.now() + 3600000).toISOString();
 let key;
 const TOOLS = [{ name: "Bash", description: "run", input_schema: { type: "object", properties: {} } }];
 
@@ -67,7 +68,7 @@ beforeAll(async () => {
   conns.a = await db.createProviderConnection({ provider: "claude", authType: "oauth", name: "me@example.invalid", email: "me@example.invalid", accessToken: "tok-a", refreshToken: "r-a", isActive: true, priority: 1 });
   conns.b = await db.createProviderConnection({ provider: "claude", authType: "oauth", name: "Second", email: "two@example.invalid", accessToken: "tok-b", refreshToken: "r-b", isActive: true, priority: 2 });
   conns.other = await db.createProviderConnection({ provider: "openai", authType: "apikey", name: "k", apiKey: "tok-k", isActive: true, priority: 1 });
-  usage[conns.a.id] = { "5h": 10, "7d": 20, resets: { "5h": "2026-01-01T05:00:00.000Z", "7d": null } };
+  usage[conns.a.id] = { "5h": 10, "7d": 20, resets: { "5h": RESET_AT, "7d": "2020-01-01T00:00:00.000Z" } }; // 7d: a stale reading
   usage[conns.b.id] = { "5h": 30, "7d": 40 };
   bal.__setUsageFetcher(async (c) => usage[c.id]);
   key = (await db.createApiKey("main", "m1")).key;
@@ -298,7 +299,7 @@ describe("Orca API", () => {
     expect(j).toMatchObject({ version: 1, autoModel: true, strategy: "spread" });
     const a = j.accounts.find((x) => x.id === conns.a.id);
     expect(Object.keys(a).sort()).toEqual(["active", "agents", "id", "name", "provider", "resets5h", "resets7d", "usage5h", "usage7d"]);
-    expect(a).toMatchObject({ provider: "claude", active: true, usage5h: 10, usage7d: 20, resets5h: "2026-01-01T05:00:00.000Z", resets7d: null });
+    expect(a).toMatchObject({ provider: "claude", active: true, usage5h: 10, usage7d: 20, resets5h: RESET_AT, resets7d: null });
     expect(a.agents).toEqual([{ sessionId: "orca-1", model: "claude-opus-5-6", effort: "medium", since: expect.any(String) }]);
     expect(new Date(a.agents[0].since).toISOString()).toBe(a.agents[0].since);
     expect(j.accounts.map((x) => x.provider)).not.toContain("openai");

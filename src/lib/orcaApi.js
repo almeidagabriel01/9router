@@ -31,6 +31,9 @@ export async function patchBody(request, allowed) {
 const safeName = (c) => [c.displayName, c.name].find((n) => typeof n === "string" && n.trim() && !n.includes("@"))?.trim()
   || `${c.provider} ${String(c.id).slice(0, 8)}`;
 
+// A reading can be older than its own reset (idle router, failed refresh): a past time says nothing.
+const upcoming = (iso) => (Date.parse(iso) > Date.now() ? iso : null);
+
 export async function orcaStatus() {
   const routing = await getRoutingSettings();
   const connections = (await getProviderConnections()).filter((c) => ORCA_PROVIDERS.includes(c.provider));
@@ -44,8 +47,8 @@ export async function orcaStatus() {
       active,
       usage5h: usage?.["5h"] ?? null,
       usage7d: usage?.["7d"] ?? null,
-      resets5h: usage?.resets?.["5h"] ?? null,
-      resets7d: usage?.resets?.["7d"] ?? null,
+      resets5h: upcoming(usage?.resets?.["5h"]),
+      resets7d: upcoming(usage?.resets?.["7d"]),
       agents: listAgents(c.id),
     };
   }));

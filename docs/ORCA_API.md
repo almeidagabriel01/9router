@@ -18,7 +18,7 @@ A key restricted to some models gets 403. No response carries tokens or emails.
 
 - `provider`: `claude`, `codex`, `antigravity` or `github`. Other providers are not listed.
 - `usage5h`, `usage7d`: percent used, or `null` when there is no reading (only Claude and Codex have one).
-- `resets5h`, `resets7d`: when each window resets, or `null` when the provider does not say.
+- `resets5h`, `resets7d`: when each window resets, or `null` when the provider does not say or the last known time has passed.
 - `PATCH /api/orca/accounts/{id}` with `{"active": false}` on the provider's last active account answers
   409 `{"error":"last_active_account"}` and changes nothing.
 - `spread` is the panel's distribution switch. `drain` uses the first account by preference until its limit, then the next.
