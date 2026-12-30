@@ -28,6 +28,7 @@ import { useHeaderSearchStore } from "@/store/headerSearchStore";
 import { useHeaderFilterStore } from "@/store/headerFilterStore";
 import AddCompatibleModal from "./components/AddCompatibleModal";
 import { STATUS_FILTER_OPTIONS, matchesStatusFilter, sortProviderCards } from "./utils";
+import { saveConnectionsActive, revertActive, activeSaveError } from "@/shared/utils/connectionActive";
 
 function getStatusDisplay(connected, error, errorCode) {
   const parts = [];
@@ -212,15 +213,11 @@ export default function ProvidersPage() {
     setConnections((prev) =>
       prev.map((c) => (matches(c) ? { ...c, isActive: newActive } : c)),
     );
-    await Promise.allSettled(
-      providerConns.map((c) =>
-        fetch(`/api/providers/${c.id}`, {
-          method: "PUT",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ isActive: newActive }),
-        }),
-      ),
-    );
+    const failed = await saveConnectionsActive(providerConns, newActive);
+    if (failed.length) {
+      setConnections((prev) => revertActive(prev, failed));
+      notify.error(activeSaveError(failed.length, providerConns.length));
+    }
   };
 
   const handleBatchTest = async (mode, providerId = null) => {

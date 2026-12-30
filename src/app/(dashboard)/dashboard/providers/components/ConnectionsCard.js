@@ -5,6 +5,8 @@ import { getStatusVariant as getConnectionStatusVariant } from "@/shared/utils/c
 import PropTypes from "prop-types";
 import { Card, Badge, Button, Modal, Select, Toggle, EditConnectionModal, ConfirmModal } from "@/shared/components";
 import WebLoginButton from "./WebLoginButton";
+import { saveConnectionsActive, activeSaveError } from "@/shared/utils/connectionActive";
+import { useNotificationStore } from "@/store/notificationStore";
 
 // ── CooldownTimer ──────────────────────────────────────────────
 function CooldownTimer({ until }) {
@@ -374,10 +376,9 @@ export default function ConnectionsCard({ providerId, isOAuth, loginProviderId =
   };
 
   const handleToggleActive = async (id, isActive) => {
-    try {
-      const res = await fetch(`/api/providers/${id}`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ isActive }) });
-      if (res.ok) setConnections((prev) => prev.map((c) => c.id === id ? { ...c, isActive } : c));
-    } catch (e) { console.log("toggle error:", e); }
+    const failed = await saveConnectionsActive([{ id }], isActive);
+    if (failed.length) useNotificationStore.getState().error(activeSaveError(1, 1));
+    else setConnections((prev) => prev.map((c) => c.id === id ? { ...c, isActive } : c));
   };
 
   const handleUpdateProxy = async (connId, proxyPoolId) => {

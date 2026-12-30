@@ -29,6 +29,8 @@ import AutoPingScheduleModal from "./AutoPingScheduleModal";
 import WebLoginButton, { WEB_LOGIN_PROVIDERS } from "../components/WebLoginButton.js";
 import MinimaxLeaseButton from "../components/MinimaxLeaseButton.js";
 import { getScheduleSlotLabels } from "@/shared/services/quotaPingSchedule";
+import { saveConnectionsActive, activeSaveError } from "@/shared/utils/connectionActive";
+import { useNotificationStore } from "@/store/notificationStore";
 
 const ONE_BY_ONE_DELAY_MS = 1000;
 
@@ -935,18 +937,9 @@ export default function ProviderDetailPage() {
   };
 
   const handleUpdateConnectionStatus = async (id, isActive) => {
-    try {
-      const res = await fetch(`/api/providers/${id}`, {
-        method: "PUT",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ isActive }),
-      });
-      if (res.ok) {
-        setConnections(prev => prev.map(c => c.id === id ? { ...c, isActive } : c));
-      }
-    } catch (error) {
-      console.log("Error updating connection status:", error);
-    }
+    const failed = await saveConnectionsActive([{ id }], isActive);
+    if (failed.length) useNotificationStore.getState().error(activeSaveError(1, 1));
+    else setConnections(prev => prev.map(c => c.id === id ? { ...c, isActive } : c));
   };
 
   const handleSwapPriority = async (index1, index2) => {

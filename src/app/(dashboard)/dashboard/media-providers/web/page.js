@@ -6,6 +6,8 @@ import { useRouter } from "next/navigation";
 import { Card, Badge, Button, Toggle } from "@/shared/components";
 import ProviderIcon from "@/shared/components/ProviderIcon";
 import { AI_PROVIDERS, getProvidersByKind } from "@/shared/constants/providers";
+import { saveConnectionsActive, revertActive, activeSaveError } from "@/shared/utils/connectionActive";
+import { useNotificationStore } from "@/store/notificationStore";
 
 function getEffectiveStatus(conn) {
   const isCooldown = Object.entries(conn).some(
@@ -188,15 +190,11 @@ export default function WebProvidersPage() {
     setConnections((prev) =>
       prev.map((c) => (c.provider === providerId ? { ...c, isActive: newActive } : c))
     );
-    await Promise.allSettled(
-      providerConns.map((c) =>
-        fetch(`/api/providers/${c.id}`, {
-          method: "PUT",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ isActive: newActive }),
-        })
-      )
-    );
+    const failed = await saveConnectionsActive(providerConns, newActive);
+    if (failed.length) {
+      setConnections((prev) => revertActive(prev, failed));
+      useNotificationStore.getState().error(activeSaveError(failed.length, providerConns.length));
+    }
   };
 
   const handleCreateCombo = async (kind) => {
