@@ -228,8 +228,8 @@ export const isBalanced = (routing, providerId) => routing.balancedProviders.inc
   || (routing.balancedProviders.includes("*") && BALANCEABLE_PROVIDERS.includes(providerId));
 
 // ---- entry point used by auth.js ----
-export async function selectConnection(providerId, available, { apiKeyId = null, sessionId = null } = {}) {
-  const routing = track(await getRoutingSettings());
+export async function selectConnection(providerId, available, { apiKeyId = null, sessionId = null, globalPool = false, routing: snapshot } = {}) {
+  const routing = track(snapshot || await getRoutingSettings());
   const pinnedId = apiKeyId ? routing.pinned[apiKeyId] : null;
   const pinned = pinnedId && available.find((c) => c.id === pinnedId);
   if (pinned) return { connection: pinned, reason: "pinned" };
@@ -238,7 +238,7 @@ export async function selectConnection(providerId, available, { apiKeyId = null,
     await Promise.all(available.map(async (c) => windows.set(c.id, await getUsage(c, routing))));
     return { connection: pickDrain(available, { windows, routing }), reason: "drain" };
   }
-  if (!isBalanced(routing, providerId)) return { connection: null };
+  if (!globalPool && !isBalanced(routing, providerId)) return { connection: null };
   const windows = new Map();
   await Promise.all(available.map(async (c) => windows.set(c.id, await getUsage(c, routing))));
   const sid = routing.distribution && routing.sessionActiveSec > 0 ? sessionId : null;
@@ -258,7 +258,7 @@ export async function selectConnection(providerId, available, { apiKeyId = null,
 export async function describeLoad(connections) {
   const routing = track(await getRoutingSettings());
   return Promise.all(connections.map(async (c) => {
-    const w = isBalanced(routing, c.provider) ? await getUsage(c, routing) : null;
+    const w = (routing.distribution || isBalanced(routing, c.provider)) ? await getUsage(c, routing) : null;
     const eff = effectiveFor(routing, c.id);
     const max = w ? utilizationOf(w, routing, c.id) : null;
     return {

@@ -57,7 +57,7 @@ const reset = async (patch = {}) => {
   await Promise.all(open.splice(0).map((r) => r.body?.cancel().catch(() => {}))); // client hangs up -> load released
   await new Promise((r) => setTimeout(r, 20));
   resetRoutingCache();
-  await updateRoutingSettings({ maxUtilization: 75, minAgentsOnHot: 1, tieBand: 5, preference: [], pinned: {}, perConnection: {}, perProvider: {}, providerAlternatives: {}, balancedProviders: ["claude", "codex"], distribution: false, ...patch });
+  await updateRoutingSettings({ maxUtilization: 75, minAgentsOnHot: 1, tieBand: 5, preference: [], pinned: {}, perConnection: {}, perProvider: {}, providerAlternatives: {}, distributionDisabledProviders: [], balancedProviders: ["claude", "codex"], distribution: false, ...patch });
 };
 
 beforeAll(async () => {
@@ -175,10 +175,15 @@ describe("ceilings end-to-end (mocked upstream)", () => {
 
   it("spreads load across accounts of a provider without usage reader when balancing all", async () => {
     await reset({ distribution: true, balancedProviders: ["*"] });
-    await db.createProviderConnection({ provider: "openai", authType: "apikey", name: "k1", apiKey: "tok-k1", isActive: true, priority: 1 });
-    await db.createProviderConnection({ provider: "openai", authType: "apikey", name: "k2", apiKey: "tok-k2", isActive: true, priority: 2 });
-    await asked("openai/gpt-4o"); await asked("openai/gpt-4o");
-    expect(new Set(upstream.calls.map((c) => c.token)).size).toBe(2);
+    const first = await db.createProviderConnection({ provider: "openai", authType: "apikey", name: "k1", apiKey: "tok-k1", isActive: true, priority: 1 });
+    const second = await db.createProviderConnection({ provider: "openai", authType: "apikey", name: "k2", apiKey: "tok-k2", isActive: true, priority: 2 });
+    try {
+      await asked("openai/gpt-4o"); await asked("openai/gpt-4o");
+      expect(new Set(upstream.calls.map((c) => c.token)).size).toBe(2);
+    } finally {
+      await db.deleteProviderConnection(first.id);
+      await db.deleteProviderConnection(second.id);
+    }
   });
 
   it("reports ceilings and alternatives on the read API, with auth and no secrets", async () => {
@@ -194,9 +199,13 @@ describe("ceilings end-to-end (mocked upstream)", () => {
   });
 });
 
+// These cases isolate Claude's per-account behavior. Cross-provider selection
+// is exercised separately in global-distribution.test.js.
+const resetClaudeDistribution = (patch) => reset({ distributionDisabledProviders: ["codex"], ...patch });
+
 describe("distribution and ceilings by account name (mocked upstream)", () => {
   it("spreads 7 simultaneous agents evenly (3/2/2), subagents of one session included, even with unequal usage", async () => {
-    await reset({ distribution: true });
+    await resetClaudeDistribution({ distribution: true });
     Object.assign(usage, { [conns.gapsgames.id]: { "5h": 10, "7d": 10 }, [conns.Pessoal.id]: { "5h": 30, "7d": 30 }, [conns.Beyond.id]: { "5h": 55, "7d": 55 } });
     bal.__setUsageFetcher(async (x) => usage[x.id]);
     for (let i = 0; i < 7; i++) await ask(keys.main, { metadata: { user_id: "same-agent-session" } });
@@ -206,7 +215,7 @@ describe("distribution and ceilings by account name (mocked upstream)", () => {
   });
 
   it("applies a ceiling stored by account name; the account's own setting wins", async () => {
-    await reset({ distribution: true, perName: { "GÁPSGames!": { maxModel: "claude-haiku-4-5" } }, perConnection: { [conns.Beyond.id]: { maxModel: "claude-opus-4-5" } } });
+    await resetClaudeDistribution({ distribution: true, perName: { "GÁPSGames!": { maxModel: "claude-haiku-4-5" } }, perConnection: { [conns.Beyond.id]: { maxModel: "claude-opus-4-5" } } });
     await db.updateProviderConnection(conns.gapsgames.id, { name: "GapsGames" });
     await db.updateProviderConnection(conns.Beyond.id, { name: "Beyond" });
     for (let i = 0; i < 3; i++) await ask(keys.main, { model: "claude/claude-opus-4-5" });
@@ -221,19 +230,19 @@ describe("distribution switch (mocked upstream)", () => {
   const setUsage = (a, b, c) => { Object.assign(usage, { [conns.gapsgames.id]: { "5h": a, "7d": a }, [conns.Pessoal.id]: { "5h": b, "7d": b }, [conns.Beyond.id]: { "5h": c, "7d": c } }); bal.__setUsageFetcher(async (x) => usage[x.id]); }; // also drops the usage cache
 
   it("off: original flow (usage decides first, so the least used account fills up)", async () => {
-    await reset({ distribution: false });
+    await resetClaudeDistribution({ distribution: false });
     setUsage(10, 30, 55);
     for (let i = 0; i < 6; i++) await ask(keys.main);
     expect(count()).toEqual([6, 0, 0]);
   });
 
   it("off: no alternatives and no balancing of non-reader providers", async () => {
-    await reset({ distribution: false, balancedProviders: ["*"], providerAlternatives: { ghost: ["claude/claude-sonnet-4-5"] } });
+    await resetClaudeDistribution({ distribution: false, balancedProviders: ["*"], providerAlternatives: { ghost: ["claude/claude-sonnet-4-5"] } });
     expect((await asked("ghost/some-model")).status).toBe(404);
   });
 
   it("on: the same load spreads 2/2/2, and switching in use takes effect on the next request", async () => {
-    await reset({ distribution: false });
+    await resetClaudeDistribution({ distribution: false });
     setUsage(10, 30, 55);
     await ask(keys.main); await ask(keys.main);
     expect(count()).toEqual([2, 0, 0]);
@@ -245,7 +254,7 @@ describe("distribution switch (mocked upstream)", () => {
   });
 
   it("on: a hot account still keeps only its minimum", async () => {
-    await reset({ distribution: true, minAgentsOnHot: 1 });
+    await resetClaudeDistribution({ distribution: true, minAgentsOnHot: 1 });
     setUsage(90, 10, 10);
     for (let i = 0; i < 6; i++) await ask(keys.main);
     expect(count()[0]).toBeLessThanOrEqual(1);
@@ -267,7 +276,7 @@ describe("sessions: one agent = one session (mocked upstream)", () => {
   const even = (counts) => Math.max(...counts) - Math.min(...counts) <= 1;
 
   it("7 idle-between-requests agents spread 3/2/2 and each keeps its account", async () => {
-    await reset({ distribution: true, sessionActiveSec: 600 });
+    await resetClaudeDistribution({ distribution: true, sessionActiveSec: 600 });
     bal.__clearSessions();
     setUsage(10, 10, 10);
     const first = {};
@@ -277,7 +286,7 @@ describe("sessions: one agent = one session (mocked upstream)", () => {
   });
 
   it("an expired session stops counting (window comes from the panel)", async () => {
-    await reset({ distribution: true, sessionActiveSec: 1 });
+    await resetClaudeDistribution({ distribution: true, sessionActiveSec: 1 });
     bal.__clearSessions();
     for (let i = 0; i < 3; i++) await sessionCalls(`e${i}`);
     await new Promise((r) => setTimeout(r, 1100));
@@ -285,7 +294,7 @@ describe("sessions: one agent = one session (mocked upstream)", () => {
   });
 
   it("switching on in use: new agents balance on top of the existing ones; off goes back to the old flow", async () => {
-    await reset({ distribution: false, sessionActiveSec: 600 });
+    await resetClaudeDistribution({ distribution: false, sessionActiveSec: 600 });
     bal.__clearSessions();
     setUsage(10, 10, 10);
     expect(await sessionCalls("a")).toBe("tok-gapsgames");  // old flow: tie, preference
@@ -298,7 +307,7 @@ describe("sessions: one agent = one session (mocked upstream)", () => {
   });
 
   it("a session whose account is full moves to another account", async () => {
-    await reset({ distribution: true, sessionActiveSec: 600 });
+    await resetClaudeDistribution({ distribution: true, sessionActiveSec: 600 });
     bal.__clearSessions();
     setUsage(10, 10, 10);
     const t1 = await sessionCalls("m");
