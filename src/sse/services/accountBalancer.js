@@ -137,7 +137,7 @@ async function defaultUsageFetcher(conn, routing) {
 
 function refresh(conn, entry, routing) {
   const ttl = routing.usageTtlSec * 1000;
-  // A failed read is retried after half the TTL; failing for too long, the old value is forgotten.
+  // A failed read is retried after half the TTL, and forgets a value that is already too old.
   const failed = () => {
     entry.at = Date.now() - ttl / 2;
     // Two TTLs at least, so a long configured TTL does not drop the reading on its first failure.

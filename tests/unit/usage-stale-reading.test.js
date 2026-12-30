@@ -83,6 +83,14 @@ describe("getClaudeUsage after a failed read", () => {
     expect(fetchMock.mock.calls.length).toBe(calls);
   });
 
+  it("lets a forced read through right after a failure", async () => {
+    failing();
+    await getClaudeUsage("force-now");
+    const calls = fetchMock.mock.calls.length;
+    await getClaudeUsage("force-now", null, { force: true });
+    expect(fetchMock.mock.calls.length).toBeGreaterThan(calls);
+  });
+
   it("keeps the last good reading across a failed forced read", async () => {
     fetchMock.mockResolvedValue(usageOk(40));
     await getClaudeUsage("forced");
@@ -118,7 +126,7 @@ describe("a window past its reset", () => {
   const settle = () => new Promise((r) => setTimeout(r, 0));
   const read = async (r = routing) => { const v = await bal.getUsage(conn, r); await settle(); return v; };
 
-  it("forgets a balancer reading only when reads keep failing, not after idle time", async () => {
+  it("forgets an old balancer reading when its refresh fails, not from idle time alone", async () => {
     let answer = async () => ({ "5h": 100, "7d": 20 });
     bal.__setUsageFetcher(() => answer());
     await read();
