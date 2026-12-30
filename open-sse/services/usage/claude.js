@@ -3,6 +3,7 @@
  */
 
 import { proxyAwareFetch } from "../../utils/proxyFetch.js";
+import { USAGE_STALE_MAX_MS } from "../../config/runtimeConfig.js";
 import { ANTHROPIC_API_VERSION, CLAUDE_CLI_VERSION } from "../../providers/shared.js";
 import { U, parseResetTime } from "./shared.js";
 
@@ -26,7 +27,8 @@ const oauthCooldown = new Map();
 // Dedup + short TTL cache per access token. Many tabs / many accounts / auto-refresh
 // all funnel through here; without this each call hits Anthropic and triggers 429.
 const USAGE_CACHE_TTL_MS = 300000;
-const usageCache = new Map(); // token -> { promise } | { result, at }
+const USAGE_RETRY_MS = 30000; // after a failed read, polls get the same answer this long
+const usageCache = new Map(); // token -> { result, at } (last good read), plus { promise } while one is in flight or { retryAt, fallback } after a failure
 
 export async function getClaudeUsage(accessToken, proxyOptions = null, options = {}) {
   const force = options?.force === true;
@@ -35,12 +37,16 @@ export async function getClaudeUsage(accessToken, proxyOptions = null, options =
   if (!force && accessToken) {
     const hit = usageCache.get(accessToken);
     if (hit?.promise) return hit.promise;
+    if (hit?.retryAt > Date.now()) return hit.fallback;
     // options.maxAgeMs lets the caller (routing panel) choose how old a read may be.
     const maxAge = Number.isFinite(options?.maxAgeMs) ? options.maxAgeMs : USAGE_CACHE_TTL_MS;
     if (hit?.result && Date.now() - hit.at < maxAge) return hit.result;
   }
 
-  const stale = (!force && accessToken && usageCache.get(accessToken)?.result) || null;
+  const prior = accessToken ? usageCache.get(accessToken) : null;
+  const lastGood = prior?.result && Date.now() - prior.at < USAGE_STALE_MAX_MS
+    ? { result: prior.result, at: prior.at }
+    : null;
 
   const promise = (async () => {
     const result = await fetchClaudeUsageRaw(accessToken, proxyOptions);
@@ -52,12 +58,18 @@ export async function getClaudeUsage(accessToken, proxyOptions = null, options =
       });
       return result;
     }
-    // Soft failure (429/error): prefer the last good read over a transient error
-    if (stale) return stale;
-    return result;
+    // Soft failure (429/error): never leave this settled promise cached, or every later
+    // call would get it back without reading again. Only while the cache is still this call's:
+    // a newer read may already have stored a better value.
+    if (usageCache.get(accessToken)?.promise === promise) {
+      const fallback = lastGood ? lastGood.result : result;
+      usageCache.set(accessToken, { ...lastGood, retryAt: Date.now() + USAGE_RETRY_MS, fallback });
+    }
+    // Prefer a recent good read over a transient error (not on a manual force)
+    return !force && lastGood ? lastGood.result : result;
   })();
 
-  if (accessToken) usageCache.set(accessToken, { promise });
+  if (accessToken) usageCache.set(accessToken, { ...lastGood, promise });
   return promise;
 }
 

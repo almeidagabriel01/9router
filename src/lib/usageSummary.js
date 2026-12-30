@@ -12,9 +12,12 @@ export function maskLabel(name) {
   return at < 0 ? s : `${s.slice(0, 1)}***`;
 }
 
-function windowOf(usage, provider, id) {
+// A reading taken before its window reset says nothing about the current window.
+export const hasReset = (resetAt, now = Date.now()) => Date.parse(resetAt) <= now;
+
+function windowOf(usage, provider, id, now) {
   const q = usage?.quotas?.[(WINDOW_KEYS[provider] || {})[id]];
-  if (!q || typeof q.used !== "number") return null;
+  if (!q || typeof q.used !== "number" || hasReset(q.resetAt, now)) return null;
   return { usedPercent: Math.round(q.used * 10) / 10, resetAt: q.resetAt || null };
 }
 
@@ -32,8 +35,8 @@ export function buildSummary({ connections, usageById = {}, byAccount = {}, load
     .filter((c) => c.isActive !== false)
     .map((c) => {
       const usage = usageById[c.id];
-      const w5h = windowOf(usage, c.provider, "5h");
-      const w7d = windowOf(usage, c.provider, "7d");
+      const w5h = windowOf(usage, c.provider, "5h", now);
+      const w7d = windowOf(usage, c.provider, "7d", now);
       const byId = { "5h": w5h, "7d": w7d };
       const eff = effectiveFor(routing, c.id);
       const known = eff.windows.map((id) => byId[id]?.usedPercent).filter((v) => v !== undefined);

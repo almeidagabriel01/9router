@@ -38,6 +38,9 @@ export const THINKING_LIMITS = {
   maxSqlJsBytes: 4 * 1024 * 1024,
 };
 
+// Oldest last-good quota reading still trusted while new reads keep failing.
+export const USAGE_STALE_MAX_MS = 600000;
+
 // Memory management config
 export const MEMORY_CONFIG = {
   sessionTtlMs: 2 * 60 * 60 * 1000,

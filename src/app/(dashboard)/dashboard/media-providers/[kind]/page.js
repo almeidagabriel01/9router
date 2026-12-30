@@ -6,6 +6,8 @@ import { useEffect, useState } from "react";
 import { Card, Badge, Button, Toggle, AddCustomEmbeddingModal } from "@/shared/components";
 import ProviderIcon from "@/shared/components/ProviderIcon";
 import { MEDIA_PROVIDER_KINDS, AI_PROVIDERS, getProvidersByKind } from "@/shared/constants/providers";
+import { saveConnectionsActive, revertActive, activeSaveError } from "@/shared/utils/connectionActive";
+import { useNotificationStore } from "@/store/notificationStore";
 
 // Kinds that support combos (currently disabled for image/tts — temporarily hidden).
 // webSearch/webFetch handled by /web page.
@@ -193,15 +195,11 @@ export default function MediaProviderKindPage() {
     setConnections((prev) =>
       prev.map((c) => (c.provider === providerId ? { ...c, isActive: newActive } : c))
     );
-    await Promise.allSettled(
-      providerConns.map((c) =>
-        fetch(`/api/providers/${c.id}`, {
-          method: "PUT",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ isActive: newActive }),
-        })
-      )
-    );
+    const failed = await saveConnectionsActive(providerConns, newActive);
+    if (failed.length) {
+      setConnections((prev) => revertActive(prev, failed));
+      useNotificationStore.getState().error(activeSaveError(failed.length, providerConns.length));
+    }
   };
 
   const handleCreateCombo = async () => {

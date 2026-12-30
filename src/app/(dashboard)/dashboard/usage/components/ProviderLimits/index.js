@@ -48,6 +48,8 @@ import UsageCredentialModal from "./UsageCredentialModal";
 import { getScheduleSlotLabels } from "@/shared/services/quotaPingSchedule";
 import { USAGE_SUPPORTED_PROVIDERS, AI_PROVIDERS } from "@/shared/constants/providers";
 import { useCopyToClipboard } from "@/shared/hooks/useCopyToClipboard";
+import { saveConnectionsActive, activeSaveError } from "@/shared/utils/connectionActive";
+import { useNotificationStore } from "@/store/notificationStore";
 
 // Maps the stored providerSpecificData.authMethod to a human label for Kiro.
 // Values come from the Kiro connect flows: builder-id/idc (device code),
@@ -503,18 +505,9 @@ export default function ProviderLimits() {
     async (id, isActive) => {
       setTogglingId(id);
       try {
-        const res = await fetch(`/api/providers/${id}`, {
-          method: "PUT",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ isActive }),
-        });
-        if (res.ok) {
-          setQuotaData((prev) => {
-            const next = { ...prev };
-            return next;
-          });
-          await reconcileConnectionsPage(fetchConnections, page);
-        }
+        const failed = await saveConnectionsActive([{ id }], isActive);
+        if (failed.length) useNotificationStore.getState().error(activeSaveError(1, 1));
+        else await reconcileConnectionsPage(fetchConnections, page);
       } catch (error) {
         console.error("Error updating connection status:", error);
       } finally {
@@ -814,15 +807,8 @@ export default function ProviderLimits() {
       if (!targetIds.length || bulkToggling) return;
       setBulkToggling(true);
       try {
-        await Promise.all(
-          targetIds.map((id) =>
-            fetch(`/api/providers/${id}`, {
-              method: "PUT",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ isActive }),
-            }),
-          ),
-        );
+        const failed = await saveConnectionsActive(targetIds.map((id) => ({ id })), isActive);
+        if (failed.length) useNotificationStore.getState().error(activeSaveError(failed.length, targetIds.length));
         await reconcileConnectionsPage(fetchConnections, page);
       } catch (error) {
         console.error("Error bulk toggling connections:", error);

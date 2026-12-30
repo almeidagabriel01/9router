@@ -1,7 +1,8 @@
 import { getClaudeUsage } from "open-sse/services/usage/claude.js";
 import { getCodexUsage } from "open-sse/services/usage/codex.js";
 import { getRoutingSettings } from "@/lib/routingSettings.js";
-import { maskLabel } from "@/lib/usageSummary.js";
+import { maskLabel, hasReset } from "@/lib/usageSummary.js";
+import { USAGE_STALE_MAX_MS } from "open-sse/config/runtimeConfig.js";
 import { effectiveFor, normalizeRouting, BALANCEABLE_PROVIDERS } from "@/lib/routingSchema.js";
 
 // Last rule read; lets the sync helpers (acquireLoad/getLoad) follow the panel without awaiting.
@@ -110,7 +111,7 @@ export function releaseWhenDone(response, release) {
 }
 
 // ---- usage (% used per window) ----
-const usageCache = new Map(); // connectionId -> { value, at, pending }
+const usageCache = new Map(); // connectionId -> { value, at, goodAt, pending }
 let usageFetcher = defaultUsageFetcher;
 export const __setUsageFetcher = (fn) => { usageFetcher = fn || defaultUsageFetcher; usageCache.clear(); };
 
@@ -136,11 +137,25 @@ async function defaultUsageFetcher(conn, routing) {
 
 function refresh(conn, entry, routing) {
   const ttl = routing.usageTtlSec * 1000;
+  // A failed read is retried after half the TTL, and forgets a value that is already too old.
+  const failed = () => {
+    entry.at = Date.now() - ttl / 2;
+    // Two TTLs at least, so a long configured TTL does not drop the reading on its first failure.
+    if (Date.now() - entry.goodAt >= Math.max(USAGE_STALE_MAX_MS, ttl * 2)) entry.value = null;
+  };
   entry.pending = usageFetcher(conn, routing)
-    .then((v) => { if (v) { entry.value = v; entry.at = Date.now(); } else entry.at = Date.now() - ttl / 2; })
-    .catch(() => { entry.at = Date.now() - ttl / 2; })
+    .then((v) => { if (v) { entry.value = v; entry.at = entry.goodAt = Date.now(); } else failed(); })
+    .catch(failed)
     .finally(() => { entry.pending = null; });
   return entry.pending;
+}
+
+// Windows whose reset time has passed become unknown (null).
+function current(value) {
+  if (!value?.resets) return value;
+  const out = { ...value };
+  for (const w of ["5h", "7d"]) if (hasReset(value.resets[w])) out[w] = null;
+  return out;
 }
 
 // Stale-while-revalidate: never blocks on a connection that already has a reading.
@@ -151,7 +166,7 @@ export async function getUsage(conn, routing = lastRouting) {
   if (!entry.value && entry.pending && routing.usageColdWaitMs > 0) {
     await Promise.race([entry.pending, new Promise((r) => setTimeout(r, routing.usageColdWaitMs).unref?.())]);
   }
-  return entry.value;
+  return current(entry.value);
 }
 
 // ---- the rule (pure) ----
