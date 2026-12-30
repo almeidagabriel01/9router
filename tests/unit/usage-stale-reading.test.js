@@ -106,15 +106,33 @@ describe("a window past its reset", () => {
     expect(account).toMatchObject({ window5h: null, window7d: { usedPercent: 20 }, status: "ok" });
   });
 
-  it("drops a balancer reading that has been failing for too long", async () => {
-    let fail = false;
-    bal.__setUsageFetcher(async () => (fail ? null : { "5h": 100, "7d": 20 }));
-    await bal.getUsage(conn, routing);
-    fail = true;
-    after(61_000);
-    expect(await bal.getUsage(conn, routing)).not.toBeNull(); // a short failure keeps the reading
+  // Lets the refresh started by getUsage settle.
+  const settle = () => new Promise((r) => setTimeout(r, 0));
+  const read = async (r = routing) => { const v = await bal.getUsage(conn, r); await settle(); return v; };
+
+  it("forgets a balancer reading only when reads keep failing, not after idle time", async () => {
+    let answer = async () => ({ "5h": 100, "7d": 20 });
+    bal.__setUsageFetcher(() => answer());
+    await read();
     after(3_600_000);
-    await bal.getUsage(conn, routing); // the failing read settles here
-    await vi.waitFor(async () => expect(await bal.getUsage(conn, routing)).toBeNull());
+    let fail;
+    answer = () => new Promise((r) => { fail = r; });
+    expect(await read()).not.toBeNull(); // idle, read still in flight
+    fail(null);
+    await settle();
+    expect(await bal.getUsage(conn, routing)).toBeNull();
+  });
+
+  it("keeps a reading through short failures, also with a long TTL", async () => {
+    for (const [ttl, wait] of [[60, 61_000], [900, 901_000]]) {
+      const r = normalizeRouting({ usageTtlSec: ttl });
+      let value = { "5h": 100, "7d": 20 };
+      bal.__setUsageFetcher(async () => value);
+      await read(r);
+      value = null;
+      after(wait);
+      await read(r); // the failed read settles here
+      expect(await read(r)).not.toBeNull();
+    }
   });
 });

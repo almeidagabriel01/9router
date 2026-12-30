@@ -140,7 +140,8 @@ function refresh(conn, entry, routing) {
   // A failed read is retried after half the TTL; failing for too long, the old value is forgotten.
   const failed = () => {
     entry.at = Date.now() - ttl / 2;
-    if (Date.now() - entry.goodAt >= USAGE_STALE_MAX_MS) entry.value = null;
+    // Two TTLs at least, so a long configured TTL does not drop the reading on its first failure.
+    if (Date.now() - entry.goodAt >= Math.max(USAGE_STALE_MAX_MS, ttl * 2)) entry.value = null;
   };
   entry.pending = usageFetcher(conn, routing)
     .then((v) => { if (v) { entry.value = v; entry.at = entry.goodAt = Date.now(); } else failed(); })
