@@ -1,0 +1,228 @@
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+const dataDir = mkdtempSync(join(tmpdir(), "9r-distribution-"));
+process.env.DATA_DIR = dataDir;
+process.env.ENABLE_REQUEST_LOGS = "false";
+
+const upstream = vi.hoisted(() => ({ calls: [], finish: [] }));
+const refresh = vi.hoisted(() => vi.fn(async (_provider, credentials) => credentials));
+vi.mock("@/sse/services/tokenRefresh.js", () => ({
+  checkAndRefreshToken: refresh,
+  updateProviderCredentials: vi.fn(),
+}));
+vi.mock("open-sse/utils/proxyFetch.js", async (original) => ({
+  ...(await original()),
+  proxyAwareFetch: async (url, options) => {
+    if (options.method !== "POST") throw new Error("Unexpected network request");
+    const body = JSON.parse(options.body);
+    const headers = new Headers(options.headers);
+    const token = (headers.get("authorization") || headers.get("x-api-key")).replace(/^Bearer /, "");
+    upstream.calls.push({ url: String(url), body, token });
+    const encoder = new TextEncoder();
+    const stream = new ReadableStream({
+      start(controller) {
+        const write = (data) => controller.enqueue(encoder.encode(data));
+        const event = (type, data) => write(`event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`);
+        let end;
+        if (body.input) {
+          const response = { id: "resp_test", model: body.model, output: [] };
+          event("response.created", { response });
+          event("response.output_text.delta", { item_id: "msg_test", output_index: 0, content_index: 0, delta: "hello" });
+          end = () => event("response.completed", { response: { ...response, status: "completed" } });
+        } else if (new URL(url).pathname.endsWith("/messages")) {
+          event("message_start", { message: { id: "msg_test", type: "message", role: "assistant", model: body.model, content: [], usage: { input_tokens: 1, output_tokens: 0 } } });
+          event("content_block_start", { index: 0, content_block: { type: "text", text: "" } });
+          event("content_block_delta", { index: 0, delta: { type: "text_delta", text: "hello" } });
+          end = () => {
+            event("content_block_stop", { index: 0 });
+            event("message_delta", { delta: { stop_reason: "end_turn" }, usage: { output_tokens: 1 } });
+            event("message_stop", {});
+          };
+        } else {
+          write(`data: ${JSON.stringify({ id: "chatcmpl_test", object: "chat.completion.chunk", model: body.model, choices: [{ index: 0, delta: { role: "assistant", content: "hello" }, finish_reason: null }] })}\n\n`);
+          end = () => write("data: [DONE]\n\n");
+        }
+        upstream.finish.push(() => { end(); controller.close(); });
+      },
+    });
+    return new Response(stream, { headers: { "content-type": "text/event-stream" } });
+  },
+}));
+
+const db = await import("@/lib/db/index.js");
+const { __setUsageFetcher, getLoadSnapshot } = await import("@/sse/services/accountBalancer.js");
+const { getModelLockKey } = await import("open-sse/services/accountFallback.js");
+const { handleChat } = await import("../../src/sse/handlers/chat.js");
+const { PUT: putConnection } = await import("../../src/app/api/providers/[id]/route.js");
+const { PUT: putRouting } = await import("../../src/app/api/settings/routing/route.js");
+
+const sonnet = "claude-sonnet-5-6";
+const terra = "gpt-5.6-terra";
+const luna = "gpt-5.6-luna";
+const providers = ["claude", "codex", "github", "openai-compatible-unmapped"];
+const accounts = {};
+const responses = [];
+let usage;
+
+const configure = async (patch) => {
+  const response = await putRouting(new Request("http://localhost/api/settings/routing", {
+    method: "PUT",
+    body: JSON.stringify(patch),
+  }));
+  expect(response.status, await response.text()).toBe(200);
+};
+
+async function setActive(provider, isActive) {
+  const { id } = accounts[provider];
+  const response = await putConnection(new Request(`http://localhost/api/providers/${id}`, {
+    method: "PUT",
+    body: JSON.stringify({ isActive }),
+  }), { params: { id } });
+  expect(response.status, await response.text()).toBe(200);
+}
+
+async function chat(model = `claude/${sonnet}`, extra = {}, endpoint = "messages", apiKey = null) {
+  const request = new Request(`http://localhost/v1/${endpoint}`, {
+    method: "POST",
+    headers: { "content-type": "application/json", ...(apiKey ? { authorization: `Bearer ${apiKey}` } : {}) },
+    body: JSON.stringify({
+      model,
+      stream: true,
+      ...(endpoint === "responses"
+        ? { input: [{ role: "user", content: "hi" }] }
+        : { max_tokens: 256, messages: [{ role: "user", content: [{ type: "text", text: "hi" }] }] }),
+      ...extra,
+    }),
+  });
+  const response = await handleChat(request);
+  responses.push(response);
+  return response;
+}
+
+async function finishResponses() {
+  upstream.finish.splice(0).forEach((finish) => finish());
+  return Promise.all(responses.splice(0).map((response) => response.text()));
+}
+
+beforeAll(async () => {
+  await db.updateSettings({ requireApiKey: false });
+  for (const [index, provider] of providers.entries()) {
+    accounts[provider] = await db.createProviderConnection({
+      provider,
+      name: `Test ${index}`,
+      authType: "oauth",
+      accessToken: provider,
+      priority: index + 1,
+      isActive: true,
+    });
+  }
+});
+
+beforeEach(async () => {
+  upstream.calls.length = 0;
+  refresh.mockClear();
+  usage = Object.fromEntries(providers.map((provider) => [provider, 10]));
+  __setUsageFetcher(async (connection) => ({ "5h": usage[connection.provider] }));
+  await Promise.all(Object.values(accounts).map(({ id }) => db.updateProviderConnection(id, {
+    isActive: true,
+    [getModelLockKey(luna)]: null,
+  })));
+  await configure({
+    distribution: true,
+    distributionModels: {},
+    distributionDisabledProviders: [],
+    perConnection: {},
+    minAgentsOnHot: 0,
+    sessionActiveSec: 0,
+  });
+});
+
+afterEach(async () => {
+  await finishResponses();
+  expect(getLoadSnapshot()).toEqual({});
+});
+
+afterAll(() => {
+  __setUsageFetcher(null);
+  rmSync(dataDir, { recursive: true, force: true });
+});
+
+describe("global chat distribution", () => {
+  it("uses catalog defaults and spreads concurrent Claude requests before any upstream failure", async () => {
+    // GitHub wins the usage tie-break even though Claude has the higher configured priority.
+    usage.github = 0;
+    expect((await chat()).status).toBe(200);
+    expect(upstream.calls[0].token).toBe("github");
+
+    const concurrent = await Promise.all([chat(), chat()]);
+    expect(concurrent.map((response) => response.status)).toEqual([200, 200]);
+    expect(upstream.calls.map((call) => call.token).sort()).toEqual(["claude", "codex", "github"]);
+    expect(getLoadSnapshot()).toEqual(Object.fromEntries(
+      ["claude", "codex", "github"].map((provider) => [accounts[provider].id, 1]),
+    ));
+    expect(upstream.calls.find((call) => call.token === "codex").body.input).toEqual(
+      expect.arrayContaining([expect.objectContaining({ role: "user" })]),
+    );
+    expect(refresh.mock.calls.map(([provider]) => provider).sort()).toEqual(["claude", "codex", "github"]);
+    for (const body of await finishResponses()) {
+      expect(body).toContain("event: content_block_delta");
+      expect(body).toContain("hello");
+    }
+  });
+
+  it("removes disabled accounts and providers immediately and safely skips an unmapped provider", async () => {
+    await setActive("codex", false);
+    await configure({ distributionDisabledProviders: ["github"] });
+
+    expect((await chat()).status).toBe(200);
+    expect(upstream.calls.map((call) => call.token)).toEqual(["claude"]);
+    await setActive("claude", false);
+    expect((await chat()).status).toBe(404);
+    expect(upstream.calls.map((call) => call.token)).toEqual(["claude"]);
+
+    await configure({ distribution: false, distributionDisabledProviders: [] });
+    expect((await chat()).status).toBe(404);
+    await configure({ distribution: true });
+    expect((await chat()).status).toBe(200);
+    expect(upstream.calls.map((call) => call.token)).toEqual(["claude", "github"]);
+  });
+
+  it("keeps a restricted API key on its allowed provider model", async () => {
+    const { id, key } = await db.createApiKey("Restricted", "test-machine");
+    await db.updateApiKey(id, { access: { restricted: true, allow: [`claude/${sonnet}`] } });
+    usage.claude = 90;
+    const results = await Promise.all([chat(undefined, {}, "messages", key), chat(undefined, {}, "messages", key)]);
+    expect(results.map((response) => response.status)).toEqual([200, 200]);
+    expect(upstream.calls.map((call) => call.token)).toEqual(["claude", "claude"]);
+  });
+
+  it("checks the actual capped target's lock and translates to and from Codex Responses", async () => {
+    await configure({
+      distributionDisabledProviders: ["github"],
+      distributionModels: { codex: { normal: terra } },
+      perConnection: { [accounts.codex.id]: { maxModel: luna, maxEffort: "low" } },
+    });
+    const lockedUntil = new Date(Date.now() + 60_000).toISOString();
+    await db.updateProviderConnection(accounts.codex.id, { [getModelLockKey(luna)]: lockedUntil });
+
+    expect((await chat()).status).toBe(200);
+    expect(upstream.calls.map((call) => call.token)).toEqual(["claude"]);
+
+    await db.updateProviderConnection(accounts.codex.id, { [getModelLockKey(luna)]: null });
+    expect((await chat(undefined, { output_config: { effort: "high" } })).status).toBe(200);
+    expect(upstream.calls[1]).toMatchObject({ token: "codex", body: { model: luna, reasoning: { effort: "low" } } });
+    expect((await finishResponses())[1]).toContain("event: content_block_delta");
+
+    await setActive("codex", false);
+    const response = await chat(`codex/${terra}`, {}, "responses");
+    expect(response.status).toBe(200);
+    expect(upstream.calls[2]).toMatchObject({
+      token: "claude",
+      body: { model: expect.stringMatching(/^claude-sonnet/), messages: expect.any(Array) },
+    });
+    expect((await finishResponses())[0]).toContain("response.output_text.delta");
+  });
+});

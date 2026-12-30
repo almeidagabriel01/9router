@@ -1,13 +1,16 @@
 import { getProviderConnections, getProviderConnectionById, validateApiKey, updateProviderConnection, getSettings, getProxyPools, getApiKeyByKey } from "@/lib/localDb";
 import { selectConnection, acquireLoad } from "./accountBalancer.js";
 import { resolveConnectionProxyConfig, pickProxyPoolId } from "@/lib/network/connectionProxy";
-import { formatRetryAfter, checkFallbackError, isModelLockActive, buildModelLockUpdate, getEarliestModelLockUntil, MODEL_LOCK_PREFIX, MODEL_LOCK_ALL } from "open-sse/services/accountFallback.js";
+import { formatRetryAfter, checkFallbackError, isModelLockActive, buildModelLockUpdate, getEarliestModelLockUntil, getModelLockKey, MODEL_LOCK_PREFIX, MODEL_LOCK_ALL } from "open-sse/services/accountFallback.js";
 import { MAX_RATE_LIMIT_COOLDOWN_MS } from "open-sse/config/errorConfig.js";
 import { getAzureDeploymentPool } from "open-sse/providers/azureDeployment.js";
 import { resolveProviderId, FREE_PROVIDERS } from "@/shared/constants/providers.js";
 import { getAntigravityQuotaCache, getAntigravityModelQuota } from "./antigravityQuota.js";
 import { recoverCodexRateLimitLocks } from "./codexQuotaRecovery.js";
 import { recoverClaudeRateLimitLocks, isClaudeUsageAvailable } from "./claudeQuotaRecovery.js";
+import { getDistributionModels } from "@/lib/distributionModels.js";
+import { readProviderCatalogs } from "@/lib/db/repos/connectionsRepo.js";
+import { stripThinkingSuffix } from "open-sse/translator/concerns/thinkingUnified.js";
 import * as log from "../utils/logger.js";
 
 // Providers whose usage endpoint can prove an upstream rate limit was reset early.
@@ -40,6 +43,16 @@ function githubMonthlyResetMs(status, errorText, provider) {
  */
 export async function getProviderCredentials(provider, excludeConnectionIds = null, model = null, options = {}) {
   const credentials = await selectProviderCredentials(provider, excludeConnectionIds, model, options);
+  if (options.globalPool) {
+    const recoveries = credentials?.recoveries || [];
+    const probe = () => Promise.all(recoveries.map(([providerId, model]) => RATE_LIMIT_RECOVERY[providerId](providerId, model)));
+    if (credentials?.allRateLimited) {
+      if ((await probe()).some(Boolean)) return selectProviderCredentials(provider, excludeConnectionIds, model, options);
+    } else {
+      void probe();
+    }
+    return credentials;
+  }
   const providerId = resolveProviderId(provider);
   const recoverRateLimitLocks = RATE_LIMIT_RECOVERY[providerId];
   if (!recoverRateLimitLocks) return credentials;
@@ -77,6 +90,12 @@ async function selectProviderCredentials(provider, excludeConnectionIds = null, 
 
     // Resolve alias to provider ID (e.g., "kc" -> "kilocode")
     const providerId = resolveProviderId(provider);
+
+    if (options.globalPool) {
+      const global = await selectDistributedCredentials(providerId, model, excludeSet, options);
+      if (global || !FREE_PROVIDERS[providerId]?.noAuth ||
+          options.routing.distributionDisabledProviders.includes(providerId)) return global;
+    }
 
     // Inject a virtual connection for no-auth free providers (with optional proxy pool from settings)
     if (FREE_PROVIDERS[providerId]?.noAuth) {
@@ -117,36 +136,7 @@ async function selectProviderCredentials(provider, excludeConnectionIds = null, 
       return null;
     }
 
-    // Antigravity quota cache is lazy: only populated after that account returns 409/429.
-    const isAntigravity = providerId === "antigravity";
-    const antigravityQuotaCache = isAntigravity && model ? getAntigravityQuotaCache() : null;
-    const isAzureDeployment = providerId === "azure" && model;
-    const azurePoolOwnsModel = isAzureDeployment && connections.some((conn) =>
-      getAzureDeploymentPool(conn.providerSpecificData).includes(model));
-
-    // Filter out model-locked, excluded, and Antigravity quota-exhausted connections.
-    const availableConnections = connections.filter(c => {
-      if (excludeSet.has(c.id)) return false;
-      if (isModelLockActive(c, model)) return false;
-      if (isAzureDeployment) {
-        const data = c.providerSpecificData;
-        if (data?.deploymentMode === "pool" && !getAzureDeploymentPool(data).includes(model)) return false;
-        if (data?.deploymentMode !== "pool" && azurePoolOwnsModel && data?.deployment !== model) return false;
-      }
-      const enabled = c.providerSpecificData?.enabledModels;
-      if (providerId === "codex" && Array.isArray(enabled) && enabled.length && requestedModel && !enabled.includes(requestedModel)) return false;
-      // Antigravity: skip if live quota exhausted for this model
-      if (isAntigravity && model && antigravityQuotaCache) {
-        const connQuotas = antigravityQuotaCache.get(c.id);
-        const quota = getAntigravityModelQuota(connQuotas, model) || connQuotas?.[model];
-        if (quota && quota.remainingPercentage <= 0 && quota.resetAt && new Date(quota.resetAt).getTime() > Date.now()) {
-          const account = c.id?.slice(0, 8) || "unknown";
-          log.info("AG_QUOTA", `${account} | CACHE_BLOCK ${model} — skip upstream until ${quota.resetAt}`);
-          return false;
-        }
-      }
-      return true;
-    });
+    const availableConnections = filterAvailableConnections(connections, { providerId, model, requestedModel, excludeSet });
 
     log.debug("AUTH", `${provider} | available: ${availableConnections.length}/${connections.length}`);
     connections.forEach(c => {
@@ -162,7 +152,8 @@ async function selectProviderCredentials(provider, excludeConnectionIds = null, 
       // Find earliest persistent lock or lazy Antigravity quota-cache reset for retry timing.
       const lockedConns = connections.filter(c => isModelLockActive(c, model));
       const expiries = lockedConns.map(c => getEarliestModelLockUntil(c)).filter(Boolean);
-      if (isAntigravity && model && antigravityQuotaCache) {
+      const antigravityQuotaCache = providerId === "antigravity" && model ? getAntigravityQuotaCache() : null;
+      if (antigravityQuotaCache) {
         connections.forEach((c) => {
           const connQuotas = antigravityQuotaCache.get(c.id);
           const quota = getAntigravityModelQuota(connQuotas, model) || connQuotas?.[model];
@@ -254,45 +245,149 @@ async function selectProviderCredentials(provider, excludeConnectionIds = null, 
       connection = availableConnections[0];
     }
 
-    const resolvedProxy = await resolveConnectionProxyConfig(connection.providerSpecificData || {});
-    // Reserve an agent slot inside the mutex so concurrent requests spread out.
-    const releaseLoad = options?.trackLoad ? acquireLoad(connection.id) : null;
-
-    return {
-      releaseLoad,
-      authType: connection.authType,
-      apiKey: connection.apiKey,
-      accessToken: connection.accessToken,
-      refreshToken: connection.refreshToken,
-      idToken: connection.idToken,
-      expiresAt: connection.expiresAt,
-      expiresIn: connection.expiresIn,
-      lastRefreshAt: connection.lastRefreshAt,
-      projectId: connection.projectId,
-      connectionName: connection.displayName || connection.name || connection.email || connection.id,
-      copilotToken: connection.providerSpecificData?.copilotToken,
-      providerSpecificData: {
-        ...(connection.providerSpecificData || {}),
-        connectionProxyEnabled: resolvedProxy.connectionProxyEnabled,
-        connectionProxyUrl: resolvedProxy.connectionProxyUrl,
-        connectionNoProxy: resolvedProxy.connectionNoProxy,
-        connectionProxyPoolId: resolvedProxy.proxyPoolId || null,
-        vercelRelayUrl: resolvedProxy.vercelRelayUrl || "",
-        strictProxy: resolvedProxy.strictProxy === true,
-      },
-      connectionId: connection.id,
-      // Eligible accounts left for this request. Executors use it to tell whether an
-      // in-stream overload can still fail over to another account.
-      availableAccountCount: options?.canServe ? availableConnections.filter(options.canServe).length : availableConnections.length,
-      // Include current status for optimization check
-      testStatus: connection.testStatus,
-      lastError: connection.lastError,
-      // Pass full connection for clearAccountError to read modelLock_* keys
-      _connection: connection
-    };
+    return await buildCredentials(connection, options.trackLoad,
+      options.canServe ? availableConnections.filter(options.canServe).length : availableConnections.length);
   } finally {
     if (resolveMutex) resolveMutex();
   }
+}
+
+async function selectDistributedCredentials(sourceProvider, sourceModel, excludeSet, options) {
+  const { routing, targetFor } = options;
+  const connections = await getProviderConnections({ isActive: true });
+  const providerIds = new Set(connections.map((connection) => connection.provider));
+  const catalogs = await readProviderCatalogs(providerIds);
+  const liveModels = Object.fromEntries([...catalogs].map(([provider, catalog]) => [provider, catalog.models]));
+  const targets = getDistributionModels(routing, sourceProvider, sourceModel, providerIds, liveModels);
+  const eligible = [];
+  const policies = new Map();
+  const locked = [];
+  const recoveries = new Map();
+  const byProvider = new Map();
+  for (const connection of connections) {
+    if (!byProvider.has(connection.provider)) byProvider.set(connection.provider, []);
+    byProvider.get(connection.provider).push(connection);
+  }
+
+  for (const [providerId, group] of byProvider) {
+    const model = targets.get(providerId);
+    if (!model) continue;
+    for (const connection of group) {
+      if (excludeSet.has(connection.id)) continue;
+      const policy = await targetFor(connection, providerId, model);
+      if (!policy.allowed) continue;
+      const cleanModel = stripThinkingSuffix(policy.model);
+      const locks = [...new Set([policy.model, cleanModel, null])]
+        .map((model) => ({ model, until: connection[getModelLockKey(model)] }))
+        .filter(({ until }) => new Date(until).getTime() > Date.now());
+      if (locks.length) {
+        const until = Math.max(...locks.map((lock) => new Date(lock.until).getTime()));
+        locked.push({ until, lastError: connection.lastError });
+        if (RATE_LIMIT_RECOVERY[providerId]) {
+          for (const { model } of locks) recoveries.set(providerId + "/" + model, [providerId, model]);
+        }
+        continue;
+      }
+      if (!filterAvailableConnections([connection], {
+        providerId, model: cleanModel, requestedModel: cleanModel, excludeSet, providerConnections: group,
+      }).length) continue;
+      eligible.push(connection);
+      policies.set(connection.id, policy);
+    }
+  }
+
+  if (eligible.length === 0) {
+    const first = locked.sort((a, b) => a.until - b.until)[0];
+    if (!first) return null;
+    const retryAfter = new Date(first.until).toISOString();
+    return {
+      allRateLimited: true,
+      retryAfter,
+      retryAfterHuman: formatRetryAfter(retryAfter),
+      lastError: first.lastError,
+      recoveries: [...recoveries.values()],
+    };
+  }
+
+  const apiKeyId = options.apiKey ? (await getApiKeyByKey(options.apiKey))?.id || null : null;
+  const { connection, reason } = await selectConnection(sourceProvider, eligible, {
+    apiKeyId, sessionId: options.sessionId, globalPool: true, routing,
+  });
+  log.info("AUTH", `${connection.provider} | ${reason} → ${connection.id?.slice(0, 8)}`);
+  const credentials = await buildCredentials(connection, options.trackLoad, eligible.length);
+  return { ...credentials, provider: connection.provider, target: policies.get(connection.id), recoveries: [...recoveries.values()] };
+}
+
+function filterAvailableConnections(connections, { providerId, model, requestedModel, excludeSet, providerConnections = connections }) {
+  // Antigravity quota cache is lazy: only populated after that account returns 409/429.
+  const isAntigravity = providerId === "antigravity";
+  const antigravityQuotaCache = isAntigravity && model ? getAntigravityQuotaCache() : null;
+  const isAzureDeployment = providerId === "azure" && model;
+  const azurePoolOwnsModel = isAzureDeployment && providerConnections.some((conn) =>
+    getAzureDeploymentPool(conn.providerSpecificData).includes(model));
+
+  // Filter out model-locked, excluded, and Antigravity quota-exhausted connections.
+  return connections.filter(c => {
+    if (excludeSet.has(c.id)) return false;
+    if (isModelLockActive(c, model)) return false;
+    if (isAzureDeployment) {
+      const data = c.providerSpecificData;
+      if (data?.deploymentMode === "pool" && !getAzureDeploymentPool(data).includes(model)) return false;
+      if (data?.deploymentMode !== "pool" && azurePoolOwnsModel && data?.deployment !== model) return false;
+    }
+    const enabled = c.providerSpecificData?.enabledModels;
+    if (providerId === "codex" && Array.isArray(enabled) && enabled.length && requestedModel && !enabled.includes(requestedModel)) return false;
+    // Antigravity: skip if live quota exhausted for this model
+    if (isAntigravity && model && antigravityQuotaCache) {
+      const connQuotas = antigravityQuotaCache.get(c.id);
+      const quota = getAntigravityModelQuota(connQuotas, model) || connQuotas?.[model];
+      if (quota && quota.remainingPercentage <= 0 && quota.resetAt && new Date(quota.resetAt).getTime() > Date.now()) {
+        const account = c.id?.slice(0, 8) || "unknown";
+        log.info("AG_QUOTA", `${account} | CACHE_BLOCK ${model} — skip upstream until ${quota.resetAt}`);
+        return false;
+      }
+    }
+    return true;
+  });
+}
+
+async function buildCredentials(connection, trackLoad, availableAccountCount) {
+  const resolvedProxy = await resolveConnectionProxyConfig(connection.providerSpecificData || {});
+  // Reserve an agent slot inside the mutex so concurrent requests spread out.
+  const releaseLoad = trackLoad ? acquireLoad(connection.id) : null;
+
+  return {
+    releaseLoad,
+    authType: connection.authType,
+    apiKey: connection.apiKey,
+    accessToken: connection.accessToken,
+    refreshToken: connection.refreshToken,
+    idToken: connection.idToken,
+    expiresAt: connection.expiresAt,
+    expiresIn: connection.expiresIn,
+    lastRefreshAt: connection.lastRefreshAt,
+    projectId: connection.projectId,
+    connectionName: connection.displayName || connection.name || connection.email || connection.id,
+    copilotToken: connection.providerSpecificData?.copilotToken,
+    providerSpecificData: {
+      ...(connection.providerSpecificData || {}),
+      connectionProxyEnabled: resolvedProxy.connectionProxyEnabled,
+      connectionProxyUrl: resolvedProxy.connectionProxyUrl,
+      connectionNoProxy: resolvedProxy.connectionNoProxy,
+      connectionProxyPoolId: resolvedProxy.proxyPoolId || null,
+      vercelRelayUrl: resolvedProxy.vercelRelayUrl || "",
+      strictProxy: resolvedProxy.strictProxy === true,
+    },
+    connectionId: connection.id,
+    // Eligible accounts left for this request. Executors use it to tell whether an
+    // in-stream overload can still fail over to another account.
+    availableAccountCount: availableAccountCount,
+    // Include current status for optimization check
+    testStatus: connection.testStatus,
+    lastError: connection.lastError,
+    // Pass full connection for clearAccountError to read modelLock_* keys
+    _connection: connection
+  };
 }
 
 /**

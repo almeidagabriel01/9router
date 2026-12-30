@@ -44,7 +44,9 @@ export const ROUTING_DEFAULTS = Object.freeze({
   autoModel: false, // on: 9router picks model and effort once per agent session (src/sse/services/autoModel.js)
   autoModelConfig: AUTO_MODEL_DEFAULTS,
   drain: false, // with distribution off: one account at a time, preference order, until its limit
-  distribution: false, // on: spread agents evenly (load first), balance any provider, allow provider alternatives. off: the original flow
+  distribution: false, // on: spread agents across enabled providers; off: the original flow
+  distributionModels: {}, // provider -> explicit model IDs for each task class
+  distributionDisabledProviders: [],
   perProvider: {},
   perName: {}, // normalized connection name -> { maxModel, maxEffort }; holds a ceiling for an account not connected yet
   modelTiers: { claude: ["haiku", "sonnet", "opus"] }, // provider -> name fragments, lowest to highest
@@ -79,6 +81,15 @@ function normPolicy(c, perAccount) {
 }
 
 const modelName = (v) => (typeof v === "string" ? v.trim().slice(0, 200) : "");
+const normalizeDistributionModels = (raw) => Object.fromEntries(
+  Object.entries(obj(raw)).flatMap(([provider, config]) => {
+    const models = TASK_CLASSES.flatMap((tier) => {
+      const model = modelName(obj(config)[tier]);
+      return model ? [[tier, model]] : [];
+    });
+    return provider.trim() && models.length ? [[provider.trim(), Object.fromEntries(models)]] : [];
+  }),
+);
 export function normalizeAutoModel(raw) {
   const r = obj(raw);
   const d = AUTO_MODEL_DEFAULTS;
@@ -108,6 +119,8 @@ export function normalizeRouting(raw) {
   out.perConnection = Object.fromEntries(Object.entries(obj(r.perConnection)).map(([id, c]) => [id, normPolicy(c, true)]));
   out.perProvider = Object.fromEntries(Object.entries(obj(r.perProvider)).map(([id, c]) => [id, normPolicy(c, false)]));
   out.distribution = r.distribution === true;
+  out.distributionModels = normalizeDistributionModels(r.distributionModels);
+  out.distributionDisabledProviders = [...new Set(strings(r.distributionDisabledProviders))];
   out.drain = r.drain === true && !out.distribution;
   out.autoModel = r.autoModel === true;
   out.autoModelConfig = normalizeAutoModel(r.autoModelConfig);
@@ -144,6 +157,19 @@ export function validateRoutingPatch(body) {
     if (!(key in body)) continue;
     if (typeof body[key] !== "boolean") errors.push(`${label}: use ligado ou desligado.`);
     else patch[key] = body[key];
+  }
+  if ("distributionDisabledProviders" in body) {
+    const disabled = body.distributionDisabledProviders;
+    if (!Array.isArray(disabled) || strings(disabled).length !== disabled.length) errors.push("Participação na distribuição: informe uma lista de provedores.");
+    else patch.distributionDisabledProviders = [...new Set(strings(disabled))];
+  }
+  if ("distributionModels" in body) {
+    const mappings = body.distributionModels;
+    if (obj(mappings) !== mappings || Object.entries(mappings).some(([provider, config]) =>
+      !provider.trim() || obj(config) !== config || Object.entries(config).some(([tier, value]) =>
+        !TASK_CLASSES.includes(tier) || typeof value !== "string" || value.trim().length > 200))) {
+      errors.push("Mapeamentos da distribuição: informe o ID do modelo para cada categoria.");
+    } else patch.distributionModels = normalizeDistributionModels(mappings);
   }
   if ("autoModelConfig" in body) {
     const c = body.autoModelConfig;

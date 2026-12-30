@@ -3,6 +3,7 @@
 import { useState, useEffect, useCallback, useRef } from "react";
 import { Card, Button } from "@/shared/components";
 import { NUMBER_PARAMS, EFFORTS, WINDOW_IDS, CRITERIA, TASK_CLASSES, CLASSIFIER_TIMEOUT } from "@/lib/routingSchema.js";
+import DistributionProviders from "./DistributionProviders";
 
 const field = "px-2 py-1 rounded-md border border-border-subtle bg-surface text-sm";
 const CLASS_LABEL = { simple: "Simples", normal: "Normal", hard: "Difícil" };
@@ -66,6 +67,7 @@ export default function RoutingClient() {
   const [r, setR] = useState(null);
   const [keys, setKeys] = useState([]);
   const [conns, setConns] = useState([]);
+  const [liveModels, setLiveModels] = useState({});
   const [live, setLive] = useState({});
   const [status, setStatus] = useState("");
   const [saved, setSaved] = useState(null);
@@ -82,11 +84,12 @@ export default function RoutingClient() {
       const [rt, k, c] = await Promise.all([
         fetch("/api/settings/routing").then((x) => x.json()),
         fetch("/api/keys").then((x) => x.json()),
-        fetch("/api/providers").then((x) => x.json()),
+        fetch("/api/providers?include=models").then((x) => x.json()),
       ]);
       setR(rt); setSaved(JSON.stringify(rt));
       setKeys(k.keys || []);
       setConns(c.connections || []);
+      setLiveModels(c.liveModels || {});
       loadLive();
     })().catch((e) => setStatus(`Falha ao carregar: ${e.message}`));
   }, [loadLive]);
@@ -125,10 +128,21 @@ export default function RoutingClient() {
 
   const send = async (body, okMsg) => {
     setStatus("Salvando...");
-    const res = await fetch("/api/settings/routing", { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
-    const data = await res.json();
-    if (res.ok) { setR(data); setSaved(JSON.stringify(data)); setStatus(okMsg); loadLive(); }
-    else setStatus(data.error || "Não foi possível salvar.");
+    try {
+      const res = await fetch("/api/settings/routing", { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+      const data = await res.json();
+      if (!res.ok) {
+        setStatus(data.error || "Não foi possível salvar.");
+        return;
+      }
+      const next = { ...data, _defaults: r._defaults, _limits: r._limits };
+      setR(next);
+      setSaved(JSON.stringify(next));
+      setStatus(okMsg);
+      loadLive();
+    } catch {
+      setStatus("Não foi possível salvar.");
+    }
   };
   const save = () => {
     const { _defaults, _limits, ...body } = r;
@@ -139,9 +153,9 @@ export default function RoutingClient() {
 
   return (
     <div className="flex flex-col gap-6 max-w-5xl">
-      <Card title="Distribuição entre contas e provedores" subtitle="Ligada: espalha agentes e subagentes por igual entre as contas disponíveis (menos agentes primeiro), balanceia qualquer provedor marcado abaixo e usa as alternativas quando um provedor esgota. Desligada: o 9router segue o fluxo original.">
+      <Card title="Distribuição global" subtitle="Distribui pedidos entre as contas ativas dos provedores participantes. A seleção considera a carga, o uso e os modelos disponíveis.">
         <label className="flex items-center gap-2 text-sm font-medium">
-          <input type="checkbox" role="switch" aria-label="Distribuição entre contas" checked={r.distribution === true} onChange={(e) => set({ distribution: e.target.checked })} />
+          <input type="checkbox" role="switch" aria-label="Distribuição global" checked={r.distribution === true} onChange={(e) => set({ distribution: e.target.checked })} />
           {r.distribution ? "Ligada" : "Desligada"}
         </label>
         <label className="flex items-center gap-2 text-sm mt-3">
@@ -149,6 +163,8 @@ export default function RoutingClient() {
           Uma conta por vez: usa a primeira da preferência até o limite, depois a próxima (só com a distribuição desligada).
         </label>
       </Card>
+
+      <DistributionProviders routing={r} connections={conns} liveModels={liveModels} onRoutingChange={set} onConnectionsChange={setConns} />
 
       <Card title="Modelo automático" subtitle="Ligado: o 9router escolhe modelo e esforço de cada agente no primeiro pedido e mantém até o fim da sessão, ignorando o modelo pedido pelo cliente. Os tetos das contas continuam valendo.">
         <div className="flex flex-col gap-3 text-sm">
@@ -200,7 +216,7 @@ export default function RoutingClient() {
             </div>
             <span className="text-xs text-text-muted">O uso da conta é o maior entre as janelas marcadas (pelo menos uma).</span>
           </div>
-          <div className="flex flex-col gap-1">
+          {!r.distribution && <div className="flex flex-col gap-1">
             <span className="font-medium">Provedores balanceados por uso</span>
             <div className="flex gap-3 pt-1">
               <label className="flex items-center gap-1">
@@ -215,7 +231,7 @@ export default function RoutingClient() {
               ))}
             </div>
             <span className="text-xs text-text-muted">Distribui os pedidos e agentes entre as contas. Sem leitura de uso (só Claude e Codex têm), vale a carga e depois a preferência. Os demais seguem a estratégia normal.</span>
-          </div>
+          </div>}
         </div>
       </Card>
 

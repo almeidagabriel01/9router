@@ -293,6 +293,7 @@ describe("strategy", () => {
   });
 
   it("spread is the distribution switch", async () => {
+    await updateRoutingSettings({ distributionDisabledProviders: ["openai"] });
     await api(settingsApi, "PATCH", { strategy: "spread" });
     expect((await getRoutingSettings()).distribution).toBe(true);
     const accounts = await tokens(4);
