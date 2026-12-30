@@ -1,6 +1,6 @@
 import { detectFormat, getTargetFormat, resolveTransport } from "../services/provider.js";
 import { translateRequest } from "../translator/index.js";
-import { applyAccountEffort, capEffort } from "../services/accountPolicy.js";
+import { applyAccountEffort, capEffort, usableCap } from "../services/accountPolicy.js";
 import { AntigravityInlineDataError } from "../translator/errors.js";
 import { applyThinking, extractThinking, stripThinkingSuffix } from "../translator/concerns/thinkingUnified.js";
 import { FORMATS } from "../translator/formats.js";
@@ -124,7 +124,7 @@ export async function handleChatCore({ body, modelInfo, credentials, accountChan
   }
 
   // Effort ceiling (routing maxEffort): lowers whatever the client or the settings above asked for.
-  if (effortCap) body = capEffort(body, effortCap);
+  if (effortCap) body = capEffort(body, usableCap(effortCap, provider, model), provider);
 
   const upstreamModel = getModelUpstreamId(alias, model, body);
 

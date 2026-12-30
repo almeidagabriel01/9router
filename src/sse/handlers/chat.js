@@ -38,7 +38,7 @@ import { extractThinking } from "open-sse/translator/concerns/thinkingUnified.js
 import { getKeyAccessContext, enforceKeyAccess, filterAdapterModels } from "../services/keyAccess.js";
 import { getRoutingSettings } from "@/lib/routingSettings.js";
 import { policyFor } from "@/lib/routingSchema.js";
-import { isModelAllowed, capModel, capModelSuffix, minEffort } from "open-sse/services/accountPolicy.js";
+import { isModelAllowed, capModel, capModelSuffix, minEffort, usableCap } from "open-sse/services/accountPolicy.js";
 import { resolveProviderId } from "@/shared/constants/providers.js";
 import { resolveSmartChoice } from "../services/systemoneRouter.js";
 import { detectClientTool } from "open-sse/utils/clientDetector.js";
@@ -298,8 +298,10 @@ async function handleSingleModelChat(body, modelStr, context, requestedModel = n
     const rt = await getRoutingSettings();
     const alts = rt.distribution ? rt.providerAlternatives?.[provider] || [] : [];
     for (const alt of alts) {
-      const altProvider = resolveProviderId(alt.split("/")[0]);
+      // Resolved like the request itself: a node prefix or an alias must match what `visited` holds.
+      const altProvider = resolveProviderId((await getModelInfo(alt))?.provider || alt.split("/")[0]);
       if (visited.has(altProvider)) continue;
+      if (await enforceKeyAccess(context.keyAccess, alt)) continue; // a restricted key only runs what its list names
       log.warn("FALLBACK", `⇄ ${provider} has no account left → ${alt}`);
       const res = await handleSingleModelChat(body, alt, { ...context, deferUnsupported: null }, null, visited);
       if (res?.ok) return res;
@@ -317,10 +319,21 @@ async function handleSingleModelChat(body, modelStr, context, requestedModel = n
   let lastError = null;
   let lastStatus = null;
   let lastHeaders = null;
+  let accountFailed = false; // an account ran the request and failed; skipping one by policy does not count
+
+  // Per-account policy from the routing panel: model allow-list, default effort and ceilings.
+  // A model above the account's maxModel runs as the ceiling model; effort is capped in chatCore.
+  const policyOn = (routing, id, name) => {
+    const cfg = policyFor(routing, id, provider, name);
+    const target = capModel(baseModel, cfg.maxModel, routing.modelTiers?.[provider]);
+    const capped = capModelSuffix(target, usableCap(cfg.maxEffort, provider, target));
+    return { cfg, capped, allowed: isModelAllowed(cfg, capped, requestedModel, `${provider}/${capped}`) };
+  };
 
   while (true) {
     model = baseModel; // each account applies its own ceiling to the requested model
-    const credentials = await getProviderCredentials(provider, excludeConnectionIds, model, { requestedModel: requestedModel || model, apiKey, trackLoad: true, sessionId: agentSessionId(clientRawRequest?.headers) });
+    const routingNow = await getRoutingSettings();
+    const credentials = await getProviderCredentials(provider, excludeConnectionIds, model, { requestedModel: requestedModel || model, apiKey, trackLoad: true, sessionId: agentSessionId(clientRawRequest?.headers), canServe: (c) => policyOn(routingNow, c.id, c.name).allowed });
 
     // All accounts unavailable
     if (!credentials || credentials.allRateLimited) {
@@ -338,21 +351,19 @@ async function handleSingleModelChat(body, modelStr, context, requestedModel = n
       return orElse(errorResponse(lastStatus || HTTP_STATUS.SERVICE_UNAVAILABLE, lastError || "All accounts unavailable", lastHeaders));
     }
 
-    // Per-account policy from the routing panel: model allow-list and default effort.
-    const routingNow = await getRoutingSettings();
-    const accountCfg = policyFor(routingNow, credentials.connectionId, provider, credentials._connection?.name);
-    // Ceiling: a model above the account's maxModel runs as the ceiling model; effort is capped in chatCore.
-    const capped = capModelSuffix(capModel(model, accountCfg.maxModel, routingNow.modelTiers?.[provider]), accountCfg.maxEffort);
+    const { cfg: accountCfg, capped, allowed } = policyOn(routingNow, credentials.connectionId, credentials._connection?.name);
     if (capped !== model) {
       log.info("CHAT", `ACC:${credentials.connectionName} ceiling: ${provider}/${model} → ${capped}`);
       model = capped;
     }
-    if (!isModelAllowed(accountCfg, model, requestedModel, `${provider}/${model}`)) {
+    if (!allowed) {
       log.warn("CHAT", `ACC:${credentials.connectionName} does not allow ${provider}/${model} → NEXT ACCOUNT`);
       credentials.releaseLoad?.(); // the slot was reserved at selection; this account will not run it
       excludeConnectionIds.add(credentials.connectionId);
-      lastError = `No account allows model ${provider}/${model}`;
-      lastStatus = HTTP_STATUS.NOT_FOUND;
+      if (!accountFailed) { // keep the real upstream error of an account that did run it
+        lastError = `No account allows model ${provider}/${model}`;
+        lastStatus = HTTP_STATUS.NOT_FOUND;
+      }
       continue;
     }
 
@@ -387,7 +398,7 @@ async function handleSingleModelChat(body, modelStr, context, requestedModel = n
     const result = await handleChatCore({
       body: { ...body, model: `${provider}/${model}` },
       modelInfo: { provider, model },
-      accountChanged: excludeConnectionIds.size > 0,
+      accountChanged: accountFailed,
       credentials: refreshedCredentials,
       log,
       clientRawRequest,
@@ -439,13 +450,12 @@ async function handleSingleModelChat(body, modelStr, context, requestedModel = n
     if (result.success) return releaseWhenDone(result.response, release);
     release();
 
-    // A request-scoped Claude failure (model-level 429, entitlement refusal,
-    // transport error) belongs to this request. Rotating accounts or cooling
-    // the credential down would evict a healthy connection.
+    // Claude's own classification only supplies the exact reset time here. Its request-scoped
+    // failures (model-level 429, transport 502) still try the next account: each account has its
+    // own quota, and markAccountUnavailable gives the failed one a short cooldown.
     const claudeError = provider === "claude"
       ? classifyClaudeError(result.status, result.error, result.response?.headers)
       : null;
-    if (claudeError?.requestScoped) return result.response;
 
     // Antigravity 409/429: refresh live quota to get exact resetAt before locking
     let quotaResetMs = null;
@@ -467,6 +477,7 @@ async function handleSingleModelChat(body, modelStr, context, requestedModel = n
     if (shouldFallback) {
       log.warn("FALLBACK", `⇄ ACC:${credentials.connectionName} UNAVAILABLE (${result.status}) → NEXT ACCOUNT`);
       excludeConnectionIds.add(credentials.connectionId);
+      accountFailed = true;
       lastError = result.error;
       lastStatus = result.status;
       lastHeaders = upstreamResponseHeaders(result.response?.headers);

@@ -1,6 +1,7 @@
 import { getClaudeUsage } from "open-sse/services/usage/claude.js";
 import { getCodexUsage } from "open-sse/services/usage/codex.js";
 import { getRoutingSettings } from "@/lib/routingSettings.js";
+import { maskLabel } from "@/lib/usageSummary.js";
 import { effectiveFor, normalizeRouting, BALANCEABLE_PROVIDERS } from "@/lib/routingSchema.js";
 
 // Last rule read; lets the sync helpers (acquireLoad/getLoad) follow the panel without awaiting.
@@ -248,7 +249,7 @@ export async function describeLoad(connections) {
     return {
       connectionId: c.id,
       provider: c.provider,
-      name: c.displayName || c.name || null,
+      name: maskLabel(c.displayName || c.name) || null, // OAuth accounts are often named by their e-mail
       activeAgents: getLoad(c.id),
       utilization: w ? { "5h": w["5h"], "7d": w["7d"], max } : null,
       hot: w ? max >= eff.maxUtilization : false,

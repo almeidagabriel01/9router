@@ -1,4 +1,6 @@
 import { extractThinking, stripThinkingSuffix, parseSuffix } from "../translator/concerns/thinkingUnified.js";
+import { CODEX_PERSISTENT } from "../providers/registry/codex.js";
+import { getThinkingLevels } from "../providers/thinkingLevels.js";
 import { effortToBudget } from "../translator/concerns/thinking.js";
 
 export const ACCOUNT_EFFORTS = ["low", "medium", "high", "xhigh"];
@@ -27,11 +29,20 @@ export function applyAccountEffort(body, effort, sourceFormat) {
 }
 
 // ---- ceilings (routing.perConnection/perProvider maxModel + maxEffort) ----
-const EFFORT_ORDER = ["minimal", "low", "medium", "high", "xhigh", "max"];
+// "ultra" and Codex "persistent" rank above "max": every ceiling must lower them.
+const EFFORT_ORDER = ["minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"];
 const rankOf = (e) => EFFORT_ORDER.indexOf(String(e ?? "").toLowerCase());
 
 // Lower one effort string to the cap; none/off/auto/unknown values are left alone.
 const lowered = (value, cap) => (rankOf(value) > rankOf(cap) ? cap : value);
+
+// The translator rounds an effort the model does not offer, sometimes upwards. Capping to the
+// highest offered level under the ceiling avoids that. No such level (or no list): the ceiling itself.
+export function usableCap(maxEffort, provider, model) {
+  if (rankOf(maxEffort) < 0) return maxEffort;
+  const levels = (getThinkingLevels(provider, stripThinkingSuffix(model)) || []).filter((l) => rankOf(l) >= 0 && rankOf(l) <= rankOf(maxEffort));
+  return levels.sort((a, b) => rankOf(b) - rankOf(a))[0] || maxEffort;
+}
 
 // Position of `model` among the provider's tiers (lowest to highest), or -1 if it matches none.
 export function tierRank(tiers, model) {
@@ -48,14 +59,16 @@ export function capModel(model, maxModel, tiers) {
 }
 
 // Effort ceiling on what the client sent (any wire shape) and on a `model(level)` suffix.
-export function capEffort(body, maxEffort) {
+// Codex writes "persistent" as effort "disabled" on the wire.
+export function capEffort(body, maxEffort, provider = null) {
   if (rankOf(maxEffort) < 0 || !body || typeof body !== "object") return body;
   const next = { ...body };
+  const cap = (e) => (provider === "codex" && e === CODEX_PERSISTENT.wireEffort ? maxEffort : lowered(e, maxEffort));
   const oc = body.output_config?.effort;
-  if (typeof oc === "string") next.output_config = { ...body.output_config, effort: lowered(oc, maxEffort) };
+  if (typeof oc === "string") next.output_config = { ...body.output_config, effort: cap(oc) };
   const re = body.reasoning?.effort;
-  if (typeof re === "string") next.reasoning = { ...body.reasoning, effort: lowered(re, maxEffort) };
-  if (typeof body.reasoning_effort === "string") next.reasoning_effort = lowered(body.reasoning_effort, maxEffort);
+  if (typeof re === "string") next.reasoning = { ...body.reasoning, effort: cap(re) };
+  if (typeof body.reasoning_effort === "string") next.reasoning_effort = cap(body.reasoning_effort);
   const budget = Number(body.thinking?.budget_tokens);
   const maxBudget = effortToBudget(maxEffort);
   if (Number.isFinite(budget) && maxBudget && budget > maxBudget) next.thinking = { ...body.thinking, budget_tokens: maxBudget };

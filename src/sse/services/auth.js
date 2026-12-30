@@ -36,6 +36,7 @@ function githubMonthlyResetMs(status, errorText, provider) {
  * @param {string|null} model - Model name for per-model rate limit filtering
  * @param {object} options - Optional connection selection constraints
  * @param {string} [options.authType] - Require connections of the given authentication type
+ * @param {function} [options.canServe] - (connection) => boolean; only these count in availableAccountCount
  */
 export async function getProviderCredentials(provider, excludeConnectionIds = null, model = null, options = {}) {
   const credentials = await selectProviderCredentials(provider, excludeConnectionIds, model, options);
@@ -282,7 +283,7 @@ async function selectProviderCredentials(provider, excludeConnectionIds = null, 
       connectionId: connection.id,
       // Eligible accounts left for this request. Executors use it to tell whether an
       // in-stream overload can still fail over to another account.
-      availableAccountCount: availableConnections.length,
+      availableAccountCount: options?.canServe ? availableConnections.filter(options.canServe).length : availableConnections.length,
       // Include current status for optimization check
       testStatus: connection.testStatus,
       lastError: connection.lastError,

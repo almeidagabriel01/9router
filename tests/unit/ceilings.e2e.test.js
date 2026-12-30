@@ -8,7 +8,7 @@ import fs from "node:fs";
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "9r-e2e-"));
 process.env.DATA_DIR = tmp;
 
-const upstream = vi.hoisted(() => ({ calls: [], streams: [] }));
+const upstream = vi.hoisted(() => ({ calls: [], streams: [], fail: {} }));
 vi.mock("open-sse/utils/proxyFetch.js", async (orig) => ({
   ...(await orig()),
   // Streaming Claude reply that stays open until the test ends it (= an agent still working).
@@ -16,6 +16,9 @@ vi.mock("open-sse/utils/proxyFetch.js", async (orig) => ({
     const body = JSON.parse(opts.body);
     const auth = opts.headers?.Authorization || opts.headers?.authorization || opts.headers?.["x-api-key"] || "";
     upstream.calls.push({ url: String(url), body, token: String(auth).replace(/^Bearer /, "") });
+    const failing = upstream.fail[upstream.calls.at(-1).token];
+    if (failing === "socket") throw Object.assign(new Error("read ECONNRESET"), { code: "ECONNRESET" });
+    if (failing) return new Response(JSON.stringify({ error: { message: "upstream says no" } }), { status: failing, headers: { "content-type": "application/json" } });
     let ctrl;
     const enc = new TextEncoder();
     const stream = new ReadableStream({ start(c) { ctrl = c; c.enqueue(enc.encode(`event: message_start\ndata: ${JSON.stringify({ type: "message_start", message: { id: "m", type: "message", role: "assistant", model: body.model, content: [], usage: { input_tokens: 1, output_tokens: 0 } } })}\n\n`)); } });
@@ -50,7 +53,7 @@ const tokenOf = (i) => upstream.calls[i].token;
 const idByToken = (t) => Object.values(conns).find((c) => c.accessToken === t)?.id;
 const nameById = (id) => Object.keys(conns).find((n) => conns[n].id === id);
 const reset = async (patch = {}) => {
-  upstream.streams.forEach((s) => s.end()); upstream.streams.length = 0; upstream.calls.length = 0;
+  upstream.streams.forEach((s) => s.end()); upstream.streams.length = 0; upstream.calls.length = 0; upstream.fail = {};
   await Promise.all(open.splice(0).map((r) => r.body?.cancel().catch(() => {}))); // client hangs up -> load released
   await new Promise((r) => setTimeout(r, 20));
   resetRoutingCache();
@@ -98,6 +101,69 @@ describe("ceilings end-to-end (mocked upstream)", () => {
     const res = await asked("ghost/some-model");
     expect(res.status).toBe(200);
     expect(upstream.calls[0].body.model).toBe("claude-sonnet-4-5"); // the alternative also obeys the ceiling
+  });
+
+  it("skipping an account by its allow-list keeps the conversation's thinking and the real upstream error", async () => {
+    const [skipped, used, alsoSkipped] = names;
+    await reset({ preference: names.map((n) => conns[n].id), perConnection: { [conns[skipped].id]: { models: ["other"] }, [conns[alsoSkipped].id]: { models: ["other"] } } });
+    await updateRoutingSettings({ balancedProviders: [] }); // priority order: the skipped account comes first
+    const thinking = { type: "thinking", thinking: "t", signature: "s".repeat(200) };
+    const history = [{ role: "user", content: "go" }, { role: "assistant", content: [thinking, { type: "tool_use", id: "toolu_1", name: "Bash", input: {} }] }, { role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_1", content: "ok" }] }];
+    const claude = () => handleChat(new Request("http://localhost/v1/messages", {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${keys.main}`, "user-agent": "claude-cli/2.1 (external, cli)", "x-claude-code-session-id": "think-1" },
+      body: JSON.stringify({ model: "claude/claude-sonnet-4-5", stream: true, max_tokens: 9000, thinking: { type: "enabled", budget_tokens: 4000 }, tools: [{ name: "Bash", input_schema: { type: "object", properties: {} } }], messages: history }),
+    }));
+    open.push(await claude());
+    expect(upstream.calls.map((c) => c.token)).toEqual([`tok-${used}`]);
+    expect(upstream.calls[0].body.messages[1].content.map((b) => b.type)).toEqual(["thinking", "tool_use"]);
+    upstream.fail[`tok-${used}`] = 402;
+    const res = await send(keys.main);
+    await db.updateProviderConnection(conns[used].id, { "modelLock_claude-sonnet-4-5": null, testStatus: "active", lastError: null, errorCode: null, backoffLevel: 0 });
+    expect(res.status).not.toBe(404);
+    expect(JSON.stringify(await res.json())).toContain("upstream says no");
+  });
+  it.each([429, "socket"])("a Claude %s on one account is tried on the next one", async (failure) => {
+    const [first, second] = names;
+    await reset({ preference: names.map((n) => conns[n].id) });
+    upstream.fail[`tok-${first}`] = failure;
+    const res = await asked("claude/claude-sonnet-4-5");
+    await db.updateProviderConnection(conns[first].id, { "modelLock_claude-sonnet-4-5": null, testStatus: "active", lastError: null, errorCode: null, backoffLevel: 0 });
+    expect(res.status).toBe(200);
+    expect(upstream.calls[0].token).toBe(`tok-${first}`);
+    expect(upstream.calls.at(-1).token).toBe(`tok-${second}`);
+  }, 30000);
+
+  it("a restricted key never runs on an alternative outside its list", async () => {
+    await reset({ distribution: true, providerAlternatives: { ghost: ["claude/claude-opus-4-5", "codex/gpt-6-sol"] } });
+    const { id, key } = await db.createApiKey("limited", "m1");
+    await db.updateApiKey(id, { access: { restricted: true, allow: ["ghost/some-model"] } });
+    const denied = await ask(key, { model: "ghost/some-model" });
+    expect(denied.status).toBe(404); // the provider's own answer
+    expect(upstream.calls).toHaveLength(0);
+    await db.updateApiKey(id, { access: { restricted: true, allow: ["ghost/some-model", "codex/gpt-6-sol"] } });
+    await ask(key, { model: "ghost/some-model" });
+    expect(upstream.calls.map((c) => c.token)).toEqual(["tok-cx"]);
+  });
+
+  it("a ceiling between two levels of the model goes down, in the body and in the model suffix", async () => {
+    const c = await db.createProviderConnection({ provider: "opencode-go", authType: "apikey", name: "ocg", apiKey: "tok-ocg", isActive: true });
+    await reset({ perProvider: { "opencode-go": { maxEffort: "medium" } } });
+    await asked("opencode-go/glm-5.4", { reasoning_effort: "max" }); // offers low, high, max
+    await asked("opencode-go/glm-5.4(max)");
+    await db.deleteProviderConnection(c.id);
+    expect(upstream.calls).toHaveLength(2);
+    for (const { body } of upstream.calls) expect(body.reasoning_effort ?? body.output_config?.effort).toBe("low");
+  });
+
+  it("two custom nodes that are each other's alternative do not loop", async () => {
+    const node = (id, prefix) => db.createProviderNode({ id, type: "openai-compatible", prefix, apiType: "chat", baseUrl: "http://127.0.0.1:9/v1", name: prefix });
+    const [a, b] = ["openai-compatible-chat-na", "openai-compatible-chat-nb"];
+    await node(a, "loop-a"); await node(b, "loop-b");
+    await reset({ distribution: true, providerAlternatives: { [a]: ["loop-b/x"], [b]: ["loop-a/x"] } });
+    const res = await asked("loop-a/x");
+    await db.deleteProviderNode(a); await db.deleteProviderNode(b);
+    expect(res.status).toBe(404);
   });
 
   it("keeps the old error when there is no alternative, and does not loop", async () => {
