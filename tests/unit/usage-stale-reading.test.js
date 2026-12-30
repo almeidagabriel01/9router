@@ -75,6 +75,14 @@ describe("getClaudeUsage after a failed read", () => {
     expect(used(await getClaudeUsage("race"))).toBe(3);
   });
 
+  it("does not hit the provider again on every poll after a failure", async () => {
+    failing();
+    await getClaudeUsage("poll");
+    const calls = fetchMock.mock.calls.length;
+    for (let i = 0; i < 5; i++) await getClaudeUsage("poll");
+    expect(fetchMock.mock.calls.length).toBe(calls);
+  });
+
   it("keeps the last good reading across a failed forced read", async () => {
     fetchMock.mockResolvedValue(usageOk(40));
     await getClaudeUsage("forced");
