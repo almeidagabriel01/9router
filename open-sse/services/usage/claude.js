@@ -57,9 +57,12 @@ export async function getClaudeUsage(accessToken, proxyOptions = null, options =
       return result;
     }
     // Soft failure (429/error): never leave this settled promise cached, or every later
-    // call would get it back without reading again.
-    if (lastGood) usageCache.set(accessToken, lastGood);
-    else usageCache.delete(accessToken);
+    // call would get it back without reading again. Only while the cache is still this call's:
+    // a newer read may already have stored a better value.
+    if (usageCache.get(accessToken)?.promise === promise) {
+      if (lastGood) usageCache.set(accessToken, lastGood);
+      else usageCache.delete(accessToken);
+    }
     // Prefer a recent good read over a transient error (not on a manual force)
     return !force && lastGood ? lastGood.result : result;
   })();

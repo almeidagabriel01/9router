@@ -10,6 +10,7 @@ import { proxyAwareFetch } from "open-sse/utils/proxyFetch.js";
 import { resolveConnectionProxyConfig } from "@/lib/network/connectionProxy";
 import { refreshAndUpdateCredentials } from "@/app/api/usage/[connectionId]/route.js";
 import { QUOTA_AUTOPING_CONFIG } from "@/shared/constants/config";
+import { hasReset } from "@/lib/usageSummary.js";
 import { getDuePingSlot, normalizePingSchedule } from "@/shared/services/quotaPingSchedule";
 
 const C = QUOTA_AUTOPING_CONFIG;
@@ -61,7 +62,7 @@ function toFiniteNumber(value, fallback = null) {
 }
 
 function isQuotaExhausted(quota) {
-  if (!quota || quota.unlimited === true) return false;
+  if (!quota || quota.unlimited === true || hasReset(quota.resetAt)) return false;
   const remaining = toFiniteNumber(quota.remaining);
   if (remaining !== null) return remaining <= 0;
 

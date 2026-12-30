@@ -60,6 +60,21 @@ describe("getClaudeUsage after a failed read", () => {
     expect(used(await getClaudeUsage("cold"))).toBe(3);
   });
 
+  it("does not let a slower failed read overwrite a newer good one", async () => {
+    fetchMock.mockResolvedValue(usageOk(100));
+    await getClaudeUsage("race");
+    let release;
+    after(301_000);
+    fetchMock.mockReturnValueOnce(new Promise((r) => { release = r; }));
+    const slow = getClaudeUsage("race"); // fails only after the forced read below
+    fetchMock.mockResolvedValue(usageOk(3));
+    await getClaudeUsage("race", null, { force: true });
+    fetchMock.mockResolvedValue(reply(429, {}));
+    release(reply(429, {}));
+    await slow;
+    expect(used(await getClaudeUsage("race"))).toBe(3);
+  });
+
   it("keeps the last good reading across a failed forced read", async () => {
     fetchMock.mockResolvedValue(usageOk(40));
     await getClaudeUsage("forced");
@@ -96,7 +111,10 @@ describe("a window past its reset", () => {
     bal.__setUsageFetcher(async () => (fail ? null : { "5h": 100, "7d": 20 }));
     await bal.getUsage(conn, routing);
     fail = true;
+    after(61_000);
+    expect(await bal.getUsage(conn, routing)).not.toBeNull(); // a short failure keeps the reading
     after(3_600_000);
-    expect(await bal.getUsage(conn, routing)).toBeNull();
+    await bal.getUsage(conn, routing); // the failing read settles here
+    await vi.waitFor(async () => expect(await bal.getUsage(conn, routing)).toBeNull());
   });
 });

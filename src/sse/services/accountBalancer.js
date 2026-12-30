@@ -137,9 +137,14 @@ async function defaultUsageFetcher(conn, routing) {
 
 function refresh(conn, entry, routing) {
   const ttl = routing.usageTtlSec * 1000;
+  // A failed read is retried after half the TTL; failing for too long, the old value is forgotten.
+  const failed = () => {
+    entry.at = Date.now() - ttl / 2;
+    if (Date.now() - entry.goodAt >= USAGE_STALE_MAX_MS) entry.value = null;
+  };
   entry.pending = usageFetcher(conn, routing)
-    .then((v) => { if (v) { entry.value = v; entry.at = entry.goodAt = Date.now(); } else entry.at = Date.now() - ttl / 2; })
-    .catch(() => { entry.at = Date.now() - ttl / 2; })
+    .then((v) => { if (v) { entry.value = v; entry.at = entry.goodAt = Date.now(); } else failed(); })
+    .catch(failed)
     .finally(() => { entry.pending = null; });
   return entry.pending;
 }
@@ -156,8 +161,6 @@ function current(value) {
 export async function getUsage(conn, routing = lastRouting) {
   let entry = usageCache.get(conn.id);
   if (!entry) { entry = { value: null, at: 0, pending: null }; usageCache.set(conn.id, entry); }
-  // Reads failing for too long: forget the old value instead of trusting it forever.
-  if (entry.value && Date.now() - entry.goodAt >= Math.max(USAGE_STALE_MAX_MS, routing.usageTtlSec * 2000)) entry.value = null;
   if (!entry.pending && Date.now() - entry.at >= routing.usageTtlSec * 1000) refresh(conn, entry, routing);
   if (!entry.value && entry.pending && routing.usageColdWaitMs > 0) {
     await Promise.race([entry.pending, new Promise((r) => setTimeout(r, routing.usageColdWaitMs).unref?.())]);
