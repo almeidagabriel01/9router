@@ -51,4 +51,4 @@ From code: `updateRoutingSettings({ pinned: { ... } })`.
   "effective": { "maxUtilization": 75, "minAgentsOnHot": 1, "windows": ["5h","7d"], "limitUtilization": 100 } }] }
 ```
 
-`activeAgents` = chat requests in flight on that account (a streamed response counts until the stream ends), or the peak seen in the last `agentActiveSec` seconds when that is set. It is per process and resets on restart. No tokens or e-mails are returned.
+`activeAgents` = chat requests in flight on that account (a streamed response counts until the stream ends), or the peak seen in the last `agentActiveSec` seconds when that is set. It is per process and resets on restart. No tokens or e-mails are returned: an account named by its e-mail shows as `m***`.

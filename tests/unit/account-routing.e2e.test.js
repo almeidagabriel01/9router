@@ -81,6 +81,16 @@ describe("routing end-to-end (mocked upstream)", () => {
     expect(names.map((n) => l[n].activeAgents)).toEqual([1, 1, 1]);
   });
 
+  it("never shows an account e-mail in the load report", async () => {
+    const mail = "someone@example.invalid";
+    const c = await db.createProviderConnection({ provider: "codex", authType: "oauth", email: mail, accessToken: "tok-m", refreshToken: "r-m", isActive: true });
+    const res = await loadRoute.GET(new Request("http://localhost/api/accounts/load", { headers: { authorization: `Bearer ${keys.main}` } }));
+    const text = await res.text();
+    await db.deleteProviderConnection(c.id);
+    expect(JSON.parse(text).accounts.find((a) => a.connectionId === c.id).name).toBe("s***");
+    expect(text).not.toContain("@");
+  });
+
   it("releases the load when the agent's stream ends", async () => {
     await reset();
     const res = await ask(keys.main);

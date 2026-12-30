@@ -97,7 +97,7 @@ describe("automatic model mode", () => {
     await chat({ thinking: { type: "enabled", budget_tokens: 30000 } });
     expect(sent().model).toBe("claude-opus-5-6");
     expect(sent().output_config).toEqual({ effort: "medium" });
-    expect(sent().thinking).toEqual({ type: "adaptive" });
+    expect(sent().thinking).toBeUndefined(); // Opus 5.6 is always adaptive: effort alone, no thinking switch
     expect(asked()).toBe(1);
   });
 
@@ -140,6 +140,17 @@ describe("automatic model mode", () => {
     await chat();
     await chat(title);
     expect(sent().model).toBe("claude-haiku-4-5-20251001");
+    await chat();
+    expect(sent().model).toBe("claude-opus-5-6");
+    expect(asked()).toBe(1);
+  });
+
+  it("a compaction model set by the client wins, and the session keeps its choice", async () => {
+    await on();
+    await chat();
+    const headers = { "x-9router-compact-model": "claude/claude-haiku-5-5", "x-claude-code-compaction": "auto", "x-claude-code-request-class": "compaction" };
+    await chat({ headers });
+    expect(sent().model).toBe("claude-haiku-5-5");
     await chat();
     expect(sent().model).toBe("claude-opus-5-6");
     expect(asked()).toBe(1);

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { capModel, capEffort, capModelSuffix, minEffort } from "../../open-sse/services/accountPolicy.js";
+import { capModel, capEffort, capModelSuffix, minEffort, usableCap } from "../../open-sse/services/accountPolicy.js";
 import { normalizeRouting, validateRoutingPatch, ceilingFor } from "../../src/lib/routingSchema.js";
 import { buildSummary } from "../../src/lib/usageSummary.js";
 import { pickByUsage } from "../../src/sse/services/accountBalancer.js";
@@ -33,10 +33,27 @@ describe("effort ceiling", () => {
     expect(capEffort({ a: 1 }, "low")).toEqual({ a: 1 });
     expect(capEffort({ reasoning_effort: "high" }, "bogus").reasoning_effort).toBe("high");
   });
+  it("uses the highest level the model accepts under the ceiling, so rounding never goes above it", () => {
+    expect(usableCap("medium", "opencode-go", "qwen4-max")).toBe("low"); // none, low, high, xhigh
+    expect(usableCap("medium", "opencode-go", "qwen4-max(xhigh)")).toBe("low");
+    expect(usableCap("xhigh", "opencode-go", "kimi-k3.1-pro")).toBe("high"); // low, medium, high, max
+    expect(usableCap("medium", "claude", "claude-opus-5-6")).toBe("medium");
+    expect(usableCap("medium", "x", "unknown-model")).toBe("medium");
+    expect(usableCap(null, "claude", "claude-opus-5-6")).toBe(null);
+  });
   it("caps the model suffix and the account default", () => {
     expect(capModelSuffix("gpt-5(xhigh)", "medium")).toBe("gpt-5(medium)");
     expect(capModelSuffix("gpt-5(low)", "medium")).toBe("gpt-5(low)");
     expect(capModelSuffix("gpt-5", "medium")).toBe("gpt-5");
+    // Levels above "max" (Codex ultra/persistent) must not slip past a ceiling.
+    expect(capEffort({ reasoning: { effort: "disabled" } }, "high", "codex").reasoning.effort).toBe("high");
+    expect(capEffort({ reasoning_effort: "disabled" }, "high", "codex").reasoning_effort).toBe("high");
+    expect(capEffort({ output_config: { effort: "disabled" } }, "high", "codex").output_config.effort).toBe("high");
+    expect(capEffort({ reasoning: { effort: "disabled" } }, "high").reasoning.effort).toBe("disabled");
+    for (const level of ["ultra", "persistent"]) {
+      expect(capModelSuffix(`gpt-6.3-astra(${level})`, "high")).toBe("gpt-6.3-astra(high)");
+      expect(capEffort({ reasoning: { effort: level } }, "high").reasoning.effort).toBe("high");
+    }
     expect(minEffort("high", "medium")).toBe("medium");
     expect(minEffort(null, "medium")).toBe(null);
   });
