@@ -310,7 +310,7 @@ describe("Orca API", () => {
     expect(j).toMatchObject({ version: 1, autoModel: true, strategy: "spread" });
     const a = j.accounts.find((x) => x.id === conns.a.id);
     expect(Object.keys(a).sort()).toEqual(["active", "agents", "id", "name", "provider", "resets5h", "resets7d", "usage5h", "usage7d"]);
-    expect(a).toMatchObject({ provider: "claude", active: true, usage5h: 10, usage7d: 20, resets5h: RESET_AT, resets7d: null });
+    expect(a).toMatchObject({ provider: "claude", active: true, usage5h: 10, usage7d: null, resets5h: RESET_AT, resets7d: null }); // 7d reset passed: unknown
     expect(a.agents).toEqual([{ sessionId: "orca-1", model: "claude-opus-5-6", effort: "medium", since: expect.any(String) }]);
     expect(new Date(a.agents[0].since).toISOString()).toBe(a.agents[0].since);
     expect(j.accounts.map((x) => x.provider)).not.toContain("openai");
