@@ -64,6 +64,7 @@ describe("isModelRefusal", () => {
     [400, "The requested model is not supported."],
     [400, '{"detail":"The \'gpt-6-sol\' model is not supported when using Codex with a ChatGPT account."}'],
     [403, '{"error": {"code": "model_not_supported"}}'],
+    [400, '{"error":{"message":"model gpt-x does not support Responses API.","code":"unsupported_api_for_model"}}'],
     [404, '{"error":{"message":"The model `x` does not exist or you do not have access to it.","code":"model_not_found"}}'],
     [404, '{"error":{"code":404,"message":"models/gemini-x is not found for API version v1beta","status":"NOT_FOUND"}}'],
     [404, '[404]: {"type":"error","error":{"type":"not_found_error","message":"model: claude-x"}}'],

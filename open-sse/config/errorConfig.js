@@ -103,7 +103,7 @@ export const ERROR_RULES = [
 export const MODEL_REFUSAL = {
   ignoredStatuses: [401, 402, 429], // credential, billing and rate limit keep their own rules
   patterns: [
-    /"(?:code|type)"\s*:\s*"(?:model_not_supported|model_not_found)"/i,
+    /"(?:code|type)"\s*:\s*"(?:model_not_supported|model_not_found|unsupported_api_for_model)"/i,
     /(?:^|\]: |"message"\s*:\s*")the requested model is not supported/i, // Copilot
     /model is not supported when using codex with a chatgpt account/i,
     /"not_found_error"\s*,\s*"message"\s*:\s*"model: /i, // Anthropic

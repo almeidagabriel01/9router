@@ -30,7 +30,7 @@ const BROWSER_UA =
 // login SPA hits evolving endpoints (/pass2/config, /v3/...), so a static
 // allowlist rots fast. (Edge-safe: plain strings only.)
 const APP_PREFIXES = [
-  "/_next/", "/api/", "/dashboard", "/v1/", "/v1beta/", "/codex", "/responses", "/systemone",
+  "/_next/", "/api/", "/dashboard", "/v1", "/v1beta", "/codex", "/responses", "/systemone",
   "/login", "/landing", "/__mimo_login/", "/i18n/", "/icons/", "/providers/",
 ];
 const APP_FILES = new Set([
