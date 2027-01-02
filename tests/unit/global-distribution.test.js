@@ -2,6 +2,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { NextRequest } from "next/server";
 
 const dataDir = mkdtempSync(join(tmpdir(), "9r-distribution-"));
 process.env.DATA_DIR = dataDir;
@@ -53,11 +54,12 @@ vi.mock("open-sse/utils/proxyFetch.js", async (original) => ({
 }));
 
 const db = await import("@/lib/db/index.js");
+const { createDashboardAuthToken } = await import("@/lib/auth/dashboardSession");
 const { __setUsageFetcher, getLoadSnapshot } = await import("@/sse/services/accountBalancer.js");
 const { getModelLockKey } = await import("open-sse/services/accountFallback.js");
 const { handleChat } = await import("../../src/sse/handlers/chat.js");
 const { PUT: putConnection } = await import("../../src/app/api/providers/[id]/route.js");
-const { PUT: putRouting } = await import("../../src/app/api/settings/routing/route.js");
+const { GET: getRouting, PUT: putRouting } = await import("../../src/app/api/settings/routing/route.js");
 
 const sonnet = "claude-sonnet-5-6";
 const terra = "gpt-5.6-terra";
@@ -67,20 +69,20 @@ const accounts = {};
 const responses = [];
 let usage;
 
+const panelRequest = async (path, body) => new NextRequest(`http://localhost${path}`, {
+  method: "PUT",
+  headers: { cookie: `auth_token=${await createDashboardAuthToken()}` },
+  body: JSON.stringify(body),
+});
+
 const configure = async (patch) => {
-  const response = await putRouting(new Request("http://localhost/api/settings/routing", {
-    method: "PUT",
-    body: JSON.stringify(patch),
-  }));
+  const response = await putRouting(await panelRequest("/api/settings/routing", patch));
   expect(response.status, await response.text()).toBe(200);
 };
 
 async function setActive(provider, isActive) {
   const { id } = accounts[provider];
-  const response = await putConnection(new Request(`http://localhost/api/providers/${id}`, {
-    method: "PUT",
-    body: JSON.stringify({ isActive }),
-  }), { params: { id } });
+  const response = await putConnection(await panelRequest(`/api/providers/${id}`, { isActive }), { params: { id } });
   expect(response.status, await response.text()).toBe(200);
 }
 
@@ -151,6 +153,12 @@ afterAll(() => {
 });
 
 describe("global chat distribution", () => {
+  it("refuses to read or change the routing rule without a login", async () => {
+    const url = "http://localhost/api/settings/routing";
+    expect((await getRouting(new NextRequest(url))).status).toBe(401);
+    expect((await putRouting(new NextRequest(url, { method: "PUT", body: JSON.stringify({ distribution: false }) }))).status).toBe(401);
+  });
+
   it("uses catalog defaults and spreads concurrent Claude requests before any upstream failure", async () => {
     // GitHub wins the usage tie-break even though Claude has the higher configured priority.
     usage.github = 0;
