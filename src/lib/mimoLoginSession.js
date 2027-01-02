@@ -30,7 +30,7 @@ const BROWSER_UA =
 // login SPA hits evolving endpoints (/pass2/config, /v3/...), so a static
 // allowlist rots fast. (Edge-safe: plain strings only.)
 const APP_PREFIXES = [
-  "/_next/", "/api/", "/dashboard", "/v1/", "/v1beta/",
+  "/_next/", "/api/", "/dashboard", "/v1/", "/v1beta/", "/codex", "/responses", "/systemone",
   "/login", "/landing", "/__mimo_login/", "/i18n/", "/icons/", "/providers/",
 ];
 const APP_FILES = new Set([
@@ -419,7 +419,8 @@ export function deRewriteUrl(rawUrl, origin, upstreamBase = null) {
 export function isAccountProxyPath(pathname) {
   // Inverted: proxy EVERYTHING except the app's own paths (only consulted
   // while a login session cookie/param is present).
-  return !APP_PATH_MATCHES(pathname);
+  // Lower case: Next matches its rewrites (/V1/models) without regard to case.
+  return !APP_PATH_MATCHES(pathname.toLowerCase());
 }
 
 export function isMimoTakeoverPath(pathname) {
