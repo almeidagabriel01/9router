@@ -13,6 +13,10 @@ import { SSE_DONE } from "../utils/sseConstants.js";
 import { ANTHROPIC_API_VERSION } from "../providers/shared.js";
 import crypto from "crypto";
 
+const MODEL_REFUSED = "The requested model is not supported";
+// /responses answers that say the same about the model, not about the request.
+const RESPONSES_REFUSED = /unsupported_api_for_model|model_not_supported|does not support Responses API/i;
+
 export class GithubExecutor extends BaseExecutor {
   constructor() {
     super("github", PROVIDERS.github);
@@ -154,10 +158,15 @@ export class GithubExecutor extends BaseExecutor {
     if (result.response.status === HTTP_STATUS.BAD_REQUEST && this.supportsResponsesEndpoint(model)) {
       const errorBody = await result.response.clone().text();
 
-      if (errorBody.includes("not accessible via the /chat/completions endpoint") || errorBody.includes("The requested model is not supported")) {
+      if (errorBody.includes("not accessible via the /chat/completions endpoint") || errorBody.includes(MODEL_REFUSED)) {
         log?.warn("GITHUB", `Model ${model} requires /responses. Switching...`);
-        this.knownCodexModels.add(model);
-        return this.executeWithResponsesEndpoint(options);
+        const escalated = await this.executeWithResponsesEndpoint(options);
+        // This set is shared by every account: remember the route only once it worked.
+        if (escalated.response.ok) this.knownCodexModels.add(model);
+        else if (errorBody.includes(MODEL_REFUSED) && RESPONSES_REFUSED.test(await escalated.response.clone().text())) {
+          return result; // neither endpoint serves it on this account
+        }
+        return escalated;
       }
     }
 

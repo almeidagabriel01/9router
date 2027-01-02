@@ -32,6 +32,7 @@ Stored in the settings table under `routing`; read through `getRoutingSettings()
 | `configCacheSec` | 2 | 0–60 s | In-memory cache of this rule (saving from the panel clears it at once). |
 | `agentActiveSec` | 0 | 0–3600 s | An agent still counts as active this long after its request ends (idle after). 0 = only while the request is open. |
 | `agentLeakMin` | 30 | 1–240 min | Safety net: an unreleased reservation expires. |
+| `modelRefusalMin` | 30 | 0–1440 min | How long an account is skipped for a model it refused (see below). 0 = ask again on every request. |
 | `refreshSec` | 30 | 0–600 s | Panel refresh of the usage. 0 = manual. |
 | `pinned` | `{}` | `{apiKeyId: connectionId}` | Pin a key to an account. |
 | `perConnection` | `{}` | see below | Per-account overrides. |
@@ -40,6 +41,10 @@ Stored in the settings table under `routing`; read through `getRoutingSettings()
 `perConnection[id]` = `{ maxUtilization, minAgentsOnHot, windows, models, effort }`; `null`/empty = use the global value. `models` (allow-list, empty = any) and `effort` (low, medium, high, xhigh) fall back to `perProvider[provider]`.
 
 From code: `updateRoutingSettings({ pinned: { ... } })`.
+
+## Model refused by an account
+
+When an account answers that it does not serve the model (for example Copilot's 400 `model_not_supported`), the request goes to the next eligible account. Accounts that are off, ceilings, allowed models and key restrictions still apply. The account is not locked and keeps no error: only that model is skipped on it, for `modelRefusalMin`. If no other account can serve the model, the accounts that refused it are asked again, and the client gets their answer. Other 400s go straight back to the client. Refusals are kept in memory and a restart clears them.
 
 ## Load
 

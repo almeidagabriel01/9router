@@ -8,7 +8,7 @@ const dataDir = mkdtempSync(join(tmpdir(), "9r-distribution-"));
 process.env.DATA_DIR = dataDir;
 process.env.ENABLE_REQUEST_LOGS = "false";
 
-const upstream = vi.hoisted(() => ({ calls: [], finish: [] }));
+const upstream = vi.hoisted(() => ({ calls: [], finish: [], errors: {} }));
 const refresh = vi.hoisted(() => vi.fn(async (_provider, credentials) => credentials));
 vi.mock("@/sse/services/tokenRefresh.js", () => ({
   checkAndRefreshToken: refresh,
@@ -22,6 +22,8 @@ vi.mock("open-sse/utils/proxyFetch.js", async (original) => ({
     const headers = new Headers(options.headers);
     const token = (headers.get("authorization") || headers.get("x-api-key")).replace(/^Bearer /, "");
     upstream.calls.push({ url: String(url), body, token });
+    const failure = upstream.errors[token];
+    if (failure) return new Response(JSON.stringify(failure.body), { status: failure.status, headers: { "content-type": "application/json" } });
     const encoder = new TextEncoder();
     const stream = new ReadableStream({
       start(controller) {
@@ -57,6 +59,7 @@ const db = await import("@/lib/db/index.js");
 const { createDashboardAuthToken } = await import("@/lib/auth/dashboardSession");
 const { __setUsageFetcher, getLoadSnapshot } = await import("@/sse/services/accountBalancer.js");
 const { getModelLockKey } = await import("open-sse/services/accountFallback.js");
+const { clearModelRefusals } = await import("@/sse/services/modelRefusals.js");
 const { handleChat } = await import("../../src/sse/handlers/chat.js");
 const { PUT: putConnection } = await import("../../src/app/api/providers/[id]/route.js");
 const { GET: getRouting, PUT: putRouting } = await import("../../src/app/api/settings/routing/route.js");
@@ -125,6 +128,8 @@ beforeAll(async () => {
 
 beforeEach(async () => {
   upstream.calls.length = 0;
+  upstream.errors = {};
+  clearModelRefusals();
   refresh.mockClear();
   usage = Object.fromEntries(providers.map((provider) => [provider, 10]));
   __setUsageFetcher(async (connection) => ({ "5h": usage[connection.provider] }));
@@ -139,6 +144,7 @@ beforeEach(async () => {
     perConnection: {},
     minAgentsOnHot: 0,
     sessionActiveSec: 0,
+    modelRefusalMin: 30,
   });
 });
 
@@ -232,5 +238,149 @@ describe("global chat distribution", () => {
       body: { model: expect.stringMatching(/^claude-sonnet/), messages: expect.any(Array) },
     });
     expect((await finishResponses())[0]).toContain("response.output_text.delta");
+  });
+});
+
+describe("an account that refuses the model", () => {
+  const refused = {
+    status: 400,
+    body: { error: { message: "The requested model is not supported.", code: "model_not_supported", param: "model", type: "invalid_request_error" } },
+  };
+  const tokens = () => upstream.calls.map((call) => call.token);
+  const inTurn = async (...args) => { const response = await chat(...args); await finishResponses(); return response; };
+
+  beforeEach(() => {
+    usage.github = 0; // GitHub is picked first
+    usage.claude = 5;
+    upstream.errors.github = refused;
+  });
+  afterEach(() => vi.restoreAllMocks());
+
+  it("sends the request to another account and leaves the first one healthy", async () => {
+    expect((await inTurn()).status).toBe(200);
+    expect(tokens()).toEqual(["github", "claude"]);
+
+    const connection = await db.getProviderConnectionById(accounts.github.id);
+    expect(connection.testStatus).not.toBe("unavailable");
+    expect(connection.lastError ?? null).toBeNull();
+    expect(connection.backoffLevel || 0).toBe(0);
+    expect(Object.entries(connection).filter(([key, value]) => key.startsWith("modelLock_") && value)).toEqual([]);
+  });
+
+  it("skips that account for that model only", async () => {
+    await inTurn();
+    await inTurn();
+    expect(tokens()).toEqual(["github", "claude", "claude"]);
+
+    upstream.errors = {};
+    expect((await inTurn("claude/claude-opus-5-6")).status).toBe(200);
+    expect(tokens().at(-1)).toBe("github");
+  });
+
+  it("asks the account again after the configured time", async () => {
+    await configure({ modelRefusalMin: 10 });
+    await inTurn();
+    const now = Date.now();
+    const clock = vi.spyOn(Date, "now").mockReturnValue(now + 9 * 60_000);
+    await inTurn();
+    clock.mockReturnValue(now + 11 * 60_000);
+    upstream.errors = {};
+    await inTurn();
+    expect(tokens()).toEqual(["github", "claude", "claude", "github"]);
+  });
+
+  it("still changes account when the refusal is not kept (0 minutes)", async () => {
+    await configure({ modelRefusalMin: 0 });
+    expect((await inTurn()).status).toBe(200);
+    expect((await inTurn()).status).toBe(200);
+    expect(tokens()).toEqual(["github", "claude", "github", "claude"]);
+  });
+
+  it("returns a malformed request's 400 without trying another account", async () => {
+    upstream.errors.github = { status: 400, body: { error: { message: "messages: at least one message is required", type: "invalid_request_error", code: "invalid_request_body" } } };
+    const response = await chat();
+    expect(response.status).toBe(400);
+    expect(await response.clone().text()).toContain("at least one message is required");
+    expect(tokens()).toEqual(["github"]);
+  });
+
+  it("returns the refusal when every account refuses, and keeps asking while nobody else can serve", async () => {
+    upstream.errors = { github: refused, claude: refused, codex: refused };
+    for (const round of [1, 2]) {
+      const response = await chat();
+      expect(response.status).toBe(400);
+      expect(await response.clone().text()).toContain("requested model is not supported");
+      expect(tokens().sort()).toEqual(Array(round).fill(["claude", "codex", "github"]).flat().sort());
+    }
+  });
+
+  it("does not use an account that is off or does not allow the model", async () => {
+    await setActive("codex", false);
+    await configure({ perConnection: { [accounts.claude.id]: { models: ["claude-haiku-5-5"] } } });
+    expect((await chat()).status).toBe(400);
+    expect(tokens()).toEqual(["github"]);
+  });
+
+  it("keeps the ceiling of the account that takes over", async () => {
+    await setActive("claude", false);
+    await configure({
+      distributionModels: { codex: { normal: terra } },
+      perConnection: { [accounts.codex.id]: { maxModel: luna, maxEffort: "low" } },
+    });
+    expect((await chat(undefined, { output_config: { effort: "high" } })).status).toBe(200);
+    expect(upstream.calls[1]).toMatchObject({ token: "codex", body: { model: luna, reasoning: { effort: "low" } } });
+  });
+
+  it("asks the client to wait when the other account is only on cooldown", async () => {
+    await setActive("codex", false);
+    await db.updateProviderConnection(accounts.claude.id, { [getModelLockKey(sonnet)]: new Date(Date.now() + 60_000).toISOString() });
+    try {
+      for (let round = 0; round < 2; round++) {
+        const response = await chat();
+        expect(response.status).toBe(503);
+        expect(response.headers.get("retry-after")).toBeTruthy();
+        expect(await response.clone().text()).not.toContain("not supported");
+      }
+      expect(tokens()).toEqual(["github"]);
+    } finally {
+      await db.updateProviderConnection(accounts.claude.id, { [getModelLockKey(sonnet)]: null });
+    }
+  });
+
+  it("does not wait for an account that may not run the model (distribution off)", async () => {
+    await configure({ distribution: false });
+    const second = await db.createProviderConnection({ provider: "github", name: "Second", authType: "oauth", accessToken: "github-2", priority: 99, isActive: true });
+    try {
+      const model = "claude-sonnet-4.6";
+      await configure({ perConnection: { [second.id]: { models: ["gpt-5.5"] } } });
+      await db.updateProviderConnection(second.id, { [getModelLockKey(model)]: new Date(Date.now() + 60_000).toISOString() });
+      for (let round = 0; round < 2; round++) expect((await inTurn(`github/${model}`)).status).toBe(400);
+      expect(tokens()).toEqual(["github", "github"]);
+    } finally {
+      await db.deleteProviderConnection(second.id);
+    }
+  });
+
+  it("keeps a restricted API key on its own list", async () => {
+    const { id, key } = await db.createApiKey("Restricted refusal", "test-machine");
+    await db.updateApiKey(id, { access: { restricted: true, allow: [`claude/${sonnet}`] } });
+    upstream.errors.claude = refused;
+    expect((await chat(undefined, {}, "messages", key)).status).toBe(400);
+    expect(tokens()).toEqual(["claude"]);
+  });
+
+  it("moves to another account of the same provider with distribution off", async () => {
+    await configure({ distribution: false });
+    const second = await db.createProviderConnection({ provider: "github", name: "Second", authType: "oauth", accessToken: "github-2", priority: 99, isActive: true });
+    try {
+      const model = "github/claude-sonnet-4.6";
+      expect((await inTurn(model)).status).toBe(200);
+      expect((await inTurn(model)).status).toBe(200);
+      expect(tokens()).toEqual(["github", "github-2", "github-2"]);
+      upstream.errors["github-2"] = refused;
+      expect((await inTurn(model)).status).toBe(400);
+    } finally {
+      await db.deleteProviderConnection(second.id);
+    }
   });
 });

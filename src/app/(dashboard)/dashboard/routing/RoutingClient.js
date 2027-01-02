@@ -247,6 +247,7 @@ export default function RoutingClient() {
           {num("agentActiveSec")}
           {num("sessionActiveSec")}
           {num("agentLeakMin")}
+          {num("modelRefusalMin")}
           {num("configCacheSec")}
           {num("refreshSec")}
         </div>

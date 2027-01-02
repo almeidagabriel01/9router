@@ -5,7 +5,7 @@
  * fail with a misleading 400 "does not support Responses API".
  */
 
-import { describe, it, expect, vi } from "vitest";
+import { afterEach, describe, it, expect, vi } from "vitest";
 import { GithubExecutor } from "../../open-sse/executors/github.js";
 
 describe("GithubExecutor.supportsResponsesEndpoint", () => {
@@ -52,5 +52,38 @@ describe("GithubExecutor.execute cached-route guard (#1062)", () => {
     expect(respSpy).not.toHaveBeenCalled();
     expect(baseSpy).toHaveBeenCalled();
     expect(result.via).toBe("chat");
+  });
+});
+
+describe("a model one Copilot account does not serve", () => {
+  const unsupported = () => new Response(JSON.stringify({ error: { message: "The requested model is not supported.", code: "model_not_supported" } }), { status: 400 });
+  const noResponsesApi = () => new Response(JSON.stringify({ error: { message: "model gpt-x does not support Responses API.", code: "unsupported_api_for_model" } }), { status: 400 });
+
+  const run = async (responsesAnswer) => {
+    const exec = new GithubExecutor();
+    vi.spyOn(Object.getPrototypeOf(Object.getPrototypeOf(exec)), "execute").mockResolvedValue({ response: unsupported() });
+    const responses = vi.spyOn(exec, "executeWithResponsesEndpoint").mockResolvedValue({ response: responsesAnswer });
+    const result = await exec.execute({ model: "gpt-x", body: { messages: [] }, log: null });
+    return { exec, responses, result };
+  };
+  afterEach(() => vi.restoreAllMocks());
+
+  it("keeps the refusal and does not send the other accounts to /responses", async () => {
+    const { exec, responses, result } = await run(noResponsesApi());
+    expect(responses).toHaveBeenCalledTimes(1);
+    expect(await result.response.text()).toContain("model_not_supported");
+    expect(exec.knownCodexModels.has("gpt-x")).toBe(false);
+  });
+
+  it("remembers /responses once it worked", async () => {
+    const { exec, result } = await run(new Response("ok"));
+    expect(result.response.status).toBe(200);
+    expect(exec.knownCodexModels.has("gpt-x")).toBe(true);
+  });
+
+  it("returns another /responses error as it is", async () => {
+    const { result } = await run(new Response("slow down", { status: 429 }));
+    expect(result.response.status).toBe(429);
+    expect(await result.response.text()).toBe("slow down");
   });
 });

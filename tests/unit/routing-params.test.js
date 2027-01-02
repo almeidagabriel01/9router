@@ -31,6 +31,10 @@ describe("schema", () => {
     expect(errors.join(" ")).toMatch(/Faixa de empate: informe um número/);
     expect(errors.join(" ")).toMatch(/Janelas: marque pelo menos uma/);
   });
+  it("keeps the model refusal time between 0 and 1440 minutes", () => {
+    for (const modelRefusalMin of [0, 1440]) expect(validateRoutingPatch({ modelRefusalMin })).toEqual({ patch: { modelRefusalMin }, errors: [] });
+    for (const modelRefusalMin of [-1, 1441, "x", ""]) expect(validateRoutingPatch({ modelRefusalMin }).errors.join(" ")).toMatch(/Recusa de modelo/);
+  });
   it("rejects a ceiling above the limit and bad criteria", () => {
     expect(validateRoutingPatch({ maxUtilization: 90, limitUtilization: 80 }).errors.join(" ")).toMatch(/não pode passar/);
     expect(validateRoutingPatch({ criteria: ["usage", "usage", "load"] }).errors.join(" ")).toMatch(/critérios/);

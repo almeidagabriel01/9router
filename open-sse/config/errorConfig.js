@@ -97,6 +97,20 @@ export const ERROR_RULES = [
   { status: 429, backoff: true },
 ];
 
+// "This account does not serve this model": the account is healthy, only the pair is refused.
+// Each pattern is tied to the error's own code or to the start of its message, because the rest
+// of the text may echo the request.
+export const MODEL_REFUSAL = {
+  ignoredStatuses: [401, 402, 429], // credential, billing and rate limit keep their own rules
+  patterns: [
+    /"(?:code|type)"\s*:\s*"(?:model_not_supported|model_not_found|unsupported_api_for_model)"/i,
+    /(?:^|\]: |"message"\s*:\s*")the requested model is not supported/i, // Copilot
+    /model is not supported when using codex with a chatgpt account/i,
+    /"not_found_error"\s*,\s*"message"\s*:\s*"model: /i, // Anthropic
+    /"message"\s*:\s*"models\/[^"\s]+ is not found/i, // Gemini
+  ],
+};
+
 // Backward compat: COOLDOWN_MS object (used by index.js re-export)
 export const COOLDOWN_MS = {
   unauthorized: COOLDOWN.long,

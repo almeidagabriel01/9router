@@ -40,7 +40,7 @@ const PUBLIC_API_PATHS = [
 
 // Public top-level prefixes (LLM API endpoints with their own API key auth).
 // Keep root-level rewrites here too: middleware runs before Next.js rewrites.
-const PUBLIC_PREFIXES = ["/v1", "/v1beta", "/api/v1", "/api/v1beta", "/codex", "/responses"];
+const PUBLIC_PREFIXES = ["/v1", "/v1beta", "/api/v1", "/api/v1beta", "/codex", "/responses", "/systemone"];
 
 // Always require JWT token regardless of requireLogin setting
 const ALWAYS_PROTECTED = [
@@ -269,7 +269,9 @@ export const __test__ = {
 };
 
 export async function proxy(request) {
-  const { pathname } = request.nextUrl;
+  // Next matches rewrite sources without regard to case (/V1/models reaches /api/v1/models),
+  // so every rule below compares the lower-case path. Keep the lists above in lower case.
+  const pathname = request.nextUrl.pathname.toLowerCase();
 
   if (pathname === "/api/headroom/extras") {
     return (await requireHeadroomExtrasAccess(request)) ?? NextResponse.next();
