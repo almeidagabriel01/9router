@@ -90,6 +90,33 @@ describe("dashboard guard public LLM API access", () => {
     expect(mocks.validateApiKey).not.toHaveBeenCalled();
   });
 
+  // Next matches rewrite sources without regard to case, so the guard must do the same.
+  it.each([
+    "/V1/models", "/V1/V1/models", "/V1Beta/models", "/API/V1/models", "/CODEX/responses", "/Responses", "/systemone", "/SystemOne",
+  ])("rejects remote %s without API key and accepts it with one", async (path) => {
+    const denied = await proxy(request(path, { host: "router.example.com" }));
+    expect(denied.status).toBe(401);
+    expect(denied.body.error).toBe("API key required for remote API access");
+
+    mocks.validateApiKey.mockResolvedValue(true);
+    expect(await proxy(request(path, { host: "router.example.com", authorization: "Bearer good" }))).toBe(mocks.nextResponse);
+  });
+
+  it.each(["/API/Settings", "/Api/Settings/Database", "/api/SHUTDOWN", "/Api/Version/Update"])("rejects %s without login", async (path) => {
+    expect((await proxy(request(path, { host: "router.example.com" }))).status).toBe(401);
+  });
+
+  it("keeps host-only routes local and the panel behind the login in any case", async () => {
+    mocks.getSettings.mockResolvedValue({ requireLogin: false });
+    expect((await proxy(request("/API/MCP/x", { host: "router.example.com" }))).status).toBe(403);
+    mocks.getSettings.mockResolvedValue({ requireLogin: true });
+    expect((await proxy(request("/Dashboard", { host: "router.example.com" }))).status).toBe(307);
+  });
+
+  it("keeps public paths public in any case", async () => {
+    expect(await proxy(request("/API/Health", { host: "router.example.com" }))).toBe(mocks.nextResponse);
+  });
+
   it("rejects remote rewritten public LLM API without API key", async () => {
     const response = await proxy(request("/api/v1/chat/completions", { host: "router.example.com" }));
 
