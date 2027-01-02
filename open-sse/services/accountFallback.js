@@ -1,4 +1,4 @@
-import { ERROR_RULES, BACKOFF_CONFIG, TRANSIENT_COOLDOWN_MS } from "../config/errorConfig.js";
+import { ERROR_RULES, BACKOFF_CONFIG, TRANSIENT_COOLDOWN_MS, MODEL_REFUSAL } from "../config/errorConfig.js";
 
 /**
  * Calculate exponential backoff cooldown for rate limits (429)
@@ -72,6 +72,13 @@ export function checkFallbackError(status, errorText, backoffLevel = 0, provider
 
   // Default: transient cooldown for any unmatched error
   return { shouldFallback: true, cooldownMs: TRANSIENT_COOLDOWN_MS };
+}
+
+/** Whether the upstream refused the model itself, so another account may still serve the request. */
+export function isModelRefusal(status, errorText) {
+  if (!(status >= 400 && status < 500) || MODEL_REFUSAL.ignoredStatuses.includes(status) || !errorText) return false;
+  const text = typeof errorText === "string" ? errorText : JSON.stringify(errorText);
+  return MODEL_REFUSAL.patterns.some((pattern) => pattern.test(text));
 }
 
 /**

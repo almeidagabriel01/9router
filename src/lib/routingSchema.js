@@ -30,6 +30,7 @@ export const NUMBER_PARAMS = {
   agentActiveSec: { def: 0, min: 0, max: 3600, unit: "s", label: "Agente conta como ativo por", help: "Depois de terminar, um agente ainda conta como ativo por este tempo (ocioso depois). 0 = só enquanto a requisição está aberta." },
   agentLeakMin: { def: 30, min: 1, max: 240, unit: "min", label: "Reserva de agente expira em", help: "Rede de segurança: uma reserva que nunca foi liberada some depois deste tempo." },
   sessionActiveSec: { def: 600, min: 0, max: 86400, unit: "s", label: "Agente (sessão) conta como ativo por", help: "Com a distribuição ligada, cada sessão de agente (Claude: x-claude-code-session-id, Codex: session-id) conta como um agente ativo na conta por este tempo desde o último pedido, mesmo parado entre pedidos, e fica na mesma conta. 0 = não usa sessão." },
+  modelRefusalMin: { def: 30, min: 0, max: 1440, unit: "min", label: "Recusa de modelo vale por", help: "Quando uma conta responde que não atende um modelo, o pedido vai para outra conta e esta fica sem receber esse modelo por este tempo. Os outros modelos dela seguem normais. 0 = pergunta de novo a cada pedido." },
   refreshSec: { def: 30, min: 0, max: 600, unit: "s", label: "Atualização do uso no painel", help: "Intervalo com que o painel recarrega o uso das contas. 0 = só manual." },
 };
 

@@ -40,6 +40,7 @@ function githubMonthlyResetMs(status, errorText, provider) {
  * @param {object} options - Optional connection selection constraints
  * @param {string} [options.authType] - Require connections of the given authentication type
  * @param {function} [options.canServe] - (connection) => boolean; only these count in availableAccountCount
+ * @param {function} [options.refuses] - (connection, model?) => boolean; refused the model recently, used only when nobody else is left
  */
 export async function getProviderCredentials(provider, excludeConnectionIds = null, model = null, options = {}) {
   const credentials = await selectProviderCredentials(provider, excludeConnectionIds, model, options);
@@ -136,7 +137,11 @@ async function selectProviderCredentials(provider, excludeConnectionIds = null, 
       return null;
     }
 
-    const availableConnections = filterAvailableConnections(connections, { providerId, model, requestedModel, excludeSet });
+    const candidates = filterAvailableConnections(connections, { providerId, model, requestedModel, excludeSet });
+    const willing = options.refuses ? candidates.filter((c) => !options.refuses(c)) : candidates;
+    // An account on cooldown may serve the model later, so waiting for it beats repeating a refusal.
+    const waiting = connections.some((c) => !excludeSet.has(c.id) && isModelLockActive(c, model));
+    const availableConnections = willing.length || waiting ? willing : candidates;
 
     log.debug("AUTH", `${provider} | available: ${availableConnections.length}/${connections.length}`);
     connections.forEach(c => {
@@ -260,6 +265,7 @@ async function selectDistributedCredentials(sourceProvider, sourceModel, exclude
   const liveModels = Object.fromEntries([...catalogs].map(([provider, catalog]) => [provider, catalog.models]));
   const targets = getDistributionModels(routing, sourceProvider, sourceModel, providerIds, liveModels);
   const eligible = [];
+  const refused = [];
   const policies = new Map();
   const locked = [];
   const recoveries = new Map();
@@ -291,11 +297,12 @@ async function selectDistributedCredentials(sourceProvider, sourceModel, exclude
       if (!filterAvailableConnections([connection], {
         providerId, model: cleanModel, requestedModel: cleanModel, excludeSet, providerConnections: group,
       }).length) continue;
-      eligible.push(connection);
+      (options.refuses?.(connection, policy.model) ? refused : eligible).push(connection);
       policies.set(connection.id, policy);
     }
   }
 
+  if (!eligible.length && !locked.length) eligible.push(...refused); // nobody else: ask them again
   if (eligible.length === 0) {
     const first = locked.sort((a, b) => a.until - b.until)[0];
     if (!first) return null;

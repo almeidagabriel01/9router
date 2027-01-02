@@ -8,6 +8,8 @@ import {
   isValidApiKey,
 } from "../services/auth.js";
 import { handleAntigravityQuotaError, clearAntigravityStrikes } from "../services/antigravityQuota.js";
+import { isModelRefusal } from "open-sse/services/accountFallback.js";
+import { noteModelRefusal, clearModelRefusal, isModelRefused } from "../services/modelRefusals.js";
 import { getSettings } from "@/lib/localDb";
 import { getCombos } from "@/lib/db/index.js";
 import { getModelInfo, getComboModels } from "../services/model.js";
@@ -321,6 +323,7 @@ async function handleSingleModelChat(body, modelStr, context, requestedModel = n
   let lastError = null;
   let lastStatus = null;
   let lastHeaders = null;
+  let refusal = null; // first answer of an account that does not serve the model
   let accountFailed = false; // an account ran the request and failed; skipping one by policy does not count
 
   // Per-account policy from the routing panel: model allow-list, default effort and ceilings.
@@ -345,6 +348,7 @@ async function handleSingleModelChat(body, modelStr, context, requestedModel = n
       trackLoad: true,
       sessionId: agentSessionId(clientRawRequest?.headers),
       canServe: (c) => localPolicy(c).allowed,
+      refuses: (c, target = localPolicy(c).model) => isModelRefused(c.id, target, routingNow),
       routing: routingNow,
       globalPool: global,
       targetFor: async (connection, providerId, candidate) => {
@@ -371,6 +375,7 @@ async function handleSingleModelChat(body, modelStr, context, requestedModel = n
         return orElse(errorResponse(HTTP_STATUS.NOT_FOUND, `No active credentials for provider: ${sourceProvider}`));
       }
       log.warn("CHAT", "No more accounts available", { provider: sourceProvider });
+      if (refusal && !accountFailed) return orElse(refusal);
       return orElse(errorResponse(lastStatus || HTTP_STATUS.SERVICE_UNAVAILABLE, lastError || "All accounts unavailable", lastHeaders));
     }
 
@@ -425,7 +430,7 @@ async function handleSingleModelChat(body, modelStr, context, requestedModel = n
     const result = await handleChatCore({
       body: { ...body, model: `${provider}/${model}` },
       modelInfo: { provider, model },
-      accountChanged: accountFailed || provider !== sourceProvider,
+      accountChanged: accountFailed || !!refusal || provider !== sourceProvider,
       credentials: refreshedCredentials,
       log,
       clientRawRequest,
@@ -469,6 +474,7 @@ async function handleSingleModelChat(body, modelStr, context, requestedModel = n
       },
       onRequestSuccess: async () => {
         await clearAccountError(credentials.connectionId, credentials, model);
+        clearModelRefusal(credentials.connectionId, model);
         // "Consecutive" strikes: a success clears the breaker for this pair.
         clearAntigravityStrikes(credentials.connectionId, model);
       }
@@ -477,6 +483,15 @@ async function handleSingleModelChat(body, modelStr, context, requestedModel = n
     // The agent slot stays reserved until the streamed body ends.
     if (result.success) return releaseWhenDone(result.response, release);
     release();
+
+    // The account is fine, it just does not serve this model: no lock, no error on it.
+    if (credentials.connectionId && isModelRefusal(result.status, result.error)) {
+      noteModelRefusal(credentials.connectionId, model);
+      log.warn("FALLBACK", `⇄ ACC:${credentials.connectionName} does not serve ${provider}/${model} (${result.status}) → NEXT ACCOUNT`);
+      excludeConnectionIds.add(credentials.connectionId);
+      refusal ||= result.response;
+      continue;
+    }
 
     // Claude's own classification only supplies the exact reset time here. Its request-scoped
     // failures (model-level 429, transport 502) still try the next account: each account has its
