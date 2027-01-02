@@ -61,7 +61,7 @@ const reset = async (patch = {}) => {
 };
 
 beforeAll(async () => {
-  await db.updateSettings({ requireApiKey: false });
+  await db.updateSettings({ requireApiKey: false, requireLogin: false });
   for (const [i, n] of names.entries()) {
     conns[n] = await db.createProviderConnection({ provider: "claude", authType: "oauth", name: n, email: `${n.toLowerCase()}@example.invalid`, accessToken: `tok-${n}`, refreshToken: `r-${n}`, isActive: true, priority: i + 1 });
     usage[conns[n].id] = { "5h": 10, "7d": 10 };

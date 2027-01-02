@@ -1,16 +1,19 @@
 import { NextResponse } from "next/server";
+import { requireDashboardApiAccess } from "@/dashboardGuard";
 import { getRoutingSettings, updateRoutingSettings, resetRoutingSettings } from "@/lib/routingSettings.js";
 import { validateRoutingPatch, ROUTING_DEFAULTS, NUMBER_PARAMS } from "@/lib/routingSchema.js";
 
 export const dynamic = "force-dynamic";
 
-// /api/settings is a protected prefix in dashboardGuard, so this route needs a login like the rest of the panel.
+// Same login rule as /api/settings: checked by dashboardGuard and again here.
 const NO_STORE = { "Cache-Control": "no-store" };
 const isObj = (v) => v && typeof v === "object" && !Array.isArray(v);
 
 // GET returns the rule plus the first-install defaults and limits (the panel's "restore default" and validation).
-export async function GET() {
+export async function GET(request) {
   try {
+    const denied = await requireDashboardApiAccess(request, NO_STORE);
+    if (denied) return denied;
     const body = { ...(await getRoutingSettings()), _defaults: ROUTING_DEFAULTS, _limits: NUMBER_PARAMS };
     return NextResponse.json(body, { headers: NO_STORE });
   } catch (error) {
@@ -22,6 +25,8 @@ export async function GET() {
 // PUT { "reset": true } restores every default.
 export async function PUT(request) {
   try {
+    const denied = await requireDashboardApiAccess(request, NO_STORE);
+    if (denied) return denied;
     const body = await request.json();
     if (!isObj(body)) return NextResponse.json({ error: "Corpo inválido." }, { status: 400 });
     if (body.reset === true) return NextResponse.json(await resetRoutingSettings(), { headers: NO_STORE });
