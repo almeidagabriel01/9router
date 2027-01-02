@@ -140,7 +140,8 @@ async function selectProviderCredentials(provider, excludeConnectionIds = null, 
     const candidates = filterAvailableConnections(connections, { providerId, model, requestedModel, excludeSet });
     const willing = options.refuses ? candidates.filter((c) => !options.refuses(c)) : candidates;
     // An account on cooldown may serve the model later, so waiting for it beats repeating a refusal.
-    const waiting = connections.some((c) => !excludeSet.has(c.id) && isModelLockActive(c, model));
+    const lockedConns = connections.filter((c) => isModelLockActive(c, model) && (options.canServe?.(c) ?? true));
+    const waiting = lockedConns.some((c) => !excludeSet.has(c.id));
     const availableConnections = willing.length || waiting ? willing : candidates;
 
     log.debug("AUTH", `${provider} | available: ${availableConnections.length}/${connections.length}`);
@@ -155,7 +156,6 @@ async function selectProviderCredentials(provider, excludeConnectionIds = null, 
 
     if (availableConnections.length === 0) {
       // Find earliest persistent lock or lazy Antigravity quota-cache reset for retry timing.
-      const lockedConns = connections.filter(c => isModelLockActive(c, model));
       const expiries = lockedConns.map(c => getEarliestModelLockUntil(c)).filter(Boolean);
       const antigravityQuotaCache = providerId === "antigravity" && model ? getAntigravityQuotaCache() : null;
       if (antigravityQuotaCache) {

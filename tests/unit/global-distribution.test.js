@@ -347,6 +347,28 @@ describe("an account that refuses the model", () => {
     }
   });
 
+  it("does not wait for an account that may not run the model (distribution off)", async () => {
+    await configure({ distribution: false });
+    const second = await db.createProviderConnection({ provider: "github", name: "Second", authType: "oauth", accessToken: "github-2", priority: 99, isActive: true });
+    try {
+      const model = "claude-sonnet-4.6";
+      await configure({ perConnection: { [second.id]: { models: ["gpt-5.5"] } } });
+      await db.updateProviderConnection(second.id, { [getModelLockKey(model)]: new Date(Date.now() + 60_000).toISOString() });
+      for (let round = 0; round < 2; round++) expect((await inTurn(`github/${model}`)).status).toBe(400);
+      expect(tokens()).toEqual(["github", "github"]);
+    } finally {
+      await db.deleteProviderConnection(second.id);
+    }
+  });
+
+  it("keeps a restricted API key on its own list", async () => {
+    const { id, key } = await db.createApiKey("Restricted refusal", "test-machine");
+    await db.updateApiKey(id, { access: { restricted: true, allow: [`claude/${sonnet}`] } });
+    upstream.errors.claude = refused;
+    expect((await chat(undefined, {}, "messages", key)).status).toBe(400);
+    expect(tokens()).toEqual(["claude"]);
+  });
+
   it("moves to another account of the same provider with distribution off", async () => {
     await configure({ distribution: false });
     const second = await db.createProviderConnection({ provider: "github", name: "Second", authType: "oauth", accessToken: "github-2", priority: 99, isActive: true });
